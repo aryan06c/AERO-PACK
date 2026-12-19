@@ -1,4 +1,8 @@
 node_modules/
-backend/node_modules/
 .env
-backend/.env
+.env*.local
+.next/
+next-env.d.ts
+*.tsbuildinfo
+src/server/data/*-shm
+src/server/data/*-wal
