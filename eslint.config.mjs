@@ -3,7 +3,7 @@ import nextVitals from 'eslint-config-next/core-web-vitals';
 
 export default defineConfig([
   ...nextVitals,
-  globalIgnores(['.next/**']),
+  globalIgnores(['.next/**', 'src/server/db/generated/**']),
   {
     // Preserve the migrated screen and provider lifecycle without enabling React Compiler.
     files: ['src/app/**/page.tsx', 'src/context/*.tsx'],

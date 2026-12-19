@@ -1,33 +1,31 @@
 ﻿# AeroPack
 
-The frontend lives in `src/app` and the API logic lives in `src/server`. The Next.js route at `/api` handles the HTTP API in both local and Vercel deployments. Open `/api/health` for a JSON health response. The browser refreshes ride updates every 15 seconds while the app is visible.
+AeroPack is a Next.js app with the frontend in `src/app` and the API in `src/server`. Prisma uses Neon PostgreSQL for accounts, group rides, telemetry, alerts, and recordings. The [Prisma schema](src/server/db/prisma/schema.prisma) and migrations live under `src/server/db/prisma`.
 
 ## Local development
 
-Use an up-to-date Node.js 22 or 24 release and pnpm.
+Use Node.js 24 and pnpm. Copy `.env.example` to `.env.local` and set `DATABASE_URL` to the Neon pooled connection string and `JWT_SECRET` to a random secret. The app uses a dedicated `aeropack` schema by default. Set `DIRECT_URL` if you have a separate direct connection for migrations. For standard Neon pooler URLs, the Prisma config derives the direct endpoint automatically.
 
 ```sh
 pnpm install
+pnpm db:migrate
 pnpm dev
 ```
 
-Open [localhost:3000](http://localhost:3000). The app creates `src/server/data/aeropack.json` on first use in development. Set `AEROPACK_JSON_PATH` in `.env.local` to use a different local file. Local JSON data is ignored by Git and excluded from Vercel uploads. Existing app queries run in memory with no on-disk SQL database.
-
-To convert an older SQLite file without overwriting an existing JSON file, run `pnpm db:export-json <sqlite-file> [json-file]`. The export verifies the source and checks that the snapshot can be restored.
+Open [localhost:3000](http://localhost:3000) and register an account. `/api/health` checks the database and reports PostgreSQL with Prisma. Ride updates refresh every 15 seconds while the app is visible. Browser GPS recording requires HTTPS or localhost and geolocation permission.
 
 ## Vercel
 
-1. Use the Next.js framework preset with the repository root as the root directory and the default build command. Use Node.js 24 if choosing a runtime manually.
-2. Connect a **private** Vercel Blob store and make `BLOB_READ_WRITE_TOKEN` available to the deployment. Set a random `JWT_SECRET` for the same environment.
-3. Deploy and open `/api/health`. A working storage connection returns JSON with `"dbDriver": "json"`.
+Use the Next.js framework preset and the repository root. Set `DATABASE_URL` and `JWT_SECRET` in each deployment environment. Run `pnpm db:migrate` against the target database before deploying changes that require a new migration. The build generates Prisma Client automatically. After deployment, open `/api/health` to verify connectivity.
 
-The server writes to `aeropack/data.json` in the private store. Use separate stores or set `AEROPACK_BLOB_PATH` separately for Preview and Production. A new Vercel store starts empty. Local ride and account data stays local unless explicitly imported into the private store.
+The old local JSON file is a backup. It is ignored by Git and excluded from Vercel uploads. New accounts and rides are stored in Neon.
 
-Browser recording requires HTTPS or localhost and geolocation permission.
+## Verification
 
 ```sh
 pnpm lint
 pnpm typecheck
-pnpm test
 pnpm build
 ```
+
+Set `TEST_DATABASE_URL` before running `pnpm test`. The API tests migrate and seed a randomly named schema in that database and remove the schema after the suite. Use a separate branch or database for regular test runs.

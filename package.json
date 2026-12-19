@@ -4,19 +4,22 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": "22.x || 24.x"
+    "node": "^22.12.0 || 24.x"
   },
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
+    "dev": "prisma generate && next dev",
+    "build": "prisma generate && next build",
     "start": "next start",
     "lint": "eslint src next.config.ts",
-    "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/server/server.test.ts",
-    "db:export-json": "tsx src/server/db/export-json.ts"
+    "typecheck": "prisma generate && tsc --noEmit",
+    "test": "prisma generate && tsx --test src/server/server.test.ts",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate deploy",
+    "db:status": "prisma migrate status"
   },
   "dependencies": {
-    "@vercel/blob": "^3.0.0",
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
     "bcryptjs": "^2.4.3",
     "hono": "^5.0.3",
     "jsonwebtoken": "^9.0.2",
@@ -37,6 +40,7 @@
     "@types/react-native-web": "^0.19.3",
     "eslint": "^9",
     "eslint-config-next": "^16.5.3",
+    "prisma": "7.10.1",
     "typescript": "^5.7.2"
   }
 }

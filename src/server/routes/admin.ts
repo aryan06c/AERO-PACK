@@ -38,7 +38,7 @@ adminRouter.get('/overview', async (c) => {
       totalRides: Number(totalRidesRes.rows[0]?.cnt ?? 0),
       activeParticipations: Number(membersRes.rows[0]?.cnt ?? 0),
       openEmergencies: Number(sosOpenRes.rows[0]?.cnt ?? 0),
-      dbDriver: 'json',
+      dbDriver: 'postgresql',
     },
     rides: rides.rows,
     users: users.rows,

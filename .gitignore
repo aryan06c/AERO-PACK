@@ -7,3 +7,4 @@ next-env.d.ts
 src/server/data/*.db*
 src/server/data/*.json
 src/server/data/*.tmp
+src/server/db/generated/

@@ -69,98 +69,74 @@ telemetryRouter.post('/:rideId/locations/batch', requireAuth, async (c) => {
     return c.json({ error: 'Invalid telemetry batch', details: parsed.error.flatten() }, 400);
   }
 
-  const db = getDb();
-  const rideRes = await db.query<{ status: string }>('SELECT status FROM rides WHERE id = $1', [rideId]);
-  if (rideRes.rows[0]?.status === 'ENDED') {
+  const { orm } = getDb();
+  const ride = await orm.ride.findUnique({ where: { id: rideId }, select: { status: true } });
+  if (ride?.status === 'ENDED') {
     return c.json({ error: 'Ride has ended; location sharing is disabled' }, 400);
   }
 
+  const userId = c.var.user.id;
+  const key = { ride_id: rideId, user_id: userId };
   const routePoints = await getActiveRoutePoints(rideId);
   const samples = [...parsed.data.samples].sort(
     (a, b) => new Date(a.recordedAt).getTime() - new Date(b.recordedAt).getTime()
   );
-
-  let insertedHistory = 0;
-  for (const s of samples) {
-    const idem = s.idempotencyKey || `${rideId}:${c.var.user.id}:${s.recordedAt}`;
-    const existing = await db.query('SELECT id FROM location_history WHERE idempotency_key = $1', [idem]);
-    if (existing.rowCount === 0) {
-      await db.query(
-        `INSERT INTO location_history (ride_id, user_id, lat, lng, accuracy_m, speed_mps, heading_deg, source, idempotency_key, recorded_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [rideId, c.var.user.id, s.lat, s.lng, s.accuracyM ?? null, s.speedMps ?? null, s.headingDeg ?? null, s.source, idem, s.recordedAt]
-      );
-      insertedHistory++;
-    }
-  }
+  const { count: insertedHistory } = await orm.locationHistory.createMany({
+    data: samples.map((sample) => ({
+      ...key,
+      lat: sample.lat,
+      lng: sample.lng,
+      accuracy_m: sample.accuracyM,
+      speed_mps: sample.speedMps,
+      heading_deg: sample.headingDeg,
+      source: sample.source,
+      idempotency_key: sample.idempotencyKey || `${rideId}:${userId}:${sample.recordedAt}`,
+      recorded_at: sample.recordedAt,
+    })),
+    skipDuplicates: true,
+  });
 
   const latest = samples[samples.length - 1];
   const proj = projectOntoRoute({ lat: latest.lat, lng: latest.lng }, routePoints);
   const now = new Date().toISOString();
-
-  await db.query(
-    `INSERT INTO rider_locations (ride_id, user_id, lat, lng, accuracy_m, speed_mps, heading_deg, altitude_m, route_progress_pct, distance_from_route_m, tracking_mode, source, recorded_at, received_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-     ON CONFLICT (ride_id, user_id) DO UPDATE SET
-       lat = EXCLUDED.lat,
-       lng = EXCLUDED.lng,
-       accuracy_m = EXCLUDED.accuracy_m,
-       speed_mps = EXCLUDED.speed_mps,
-       heading_deg = EXCLUDED.heading_deg,
-       altitude_m = EXCLUDED.altitude_m,
-       route_progress_pct = EXCLUDED.route_progress_pct,
-       distance_from_route_m = EXCLUDED.distance_from_route_m,
-       tracking_mode = EXCLUDED.tracking_mode,
-       source = EXCLUDED.source,
-       recorded_at = EXCLUDED.recorded_at,
-       received_at = EXCLUDED.received_at`,
-    [
-      rideId,
-      c.var.user.id,
-      latest.lat,
-      latest.lng,
-      latest.accuracyM ?? null,
-      latest.speedMps ?? null,
-      latest.headingDeg ?? null,
-      latest.altitudeM ?? null,
-      proj.progressPct,
-      proj.distanceFromRouteM,
-      latest.trackingMode,
-      latest.source,
-      latest.recordedAt,
-      now,
-    ]
-  );
+  const position = {
+    lat: latest.lat,
+    lng: latest.lng,
+    accuracy_m: latest.accuracyM ?? null,
+    speed_mps: latest.speedMps ?? null,
+    heading_deg: latest.headingDeg ?? null,
+    altitude_m: latest.altitudeM ?? null,
+    route_progress_pct: proj.progressPct,
+    distance_from_route_m: proj.distanceFromRouteM,
+    tracking_mode: latest.trackingMode,
+    source: latest.source,
+    recorded_at: latest.recordedAt,
+    received_at: now,
+  };
+  await orm.riderLocation.upsert({
+    where: { ride_id_user_id: key },
+    create: { ...key, ...position },
+    update: position,
+  });
 
   if (parsed.data.deviceStatus) {
-    const ds = parsed.data.deviceStatus;
-    await db.query(
-      `INSERT INTO device_status (ride_id, user_id, battery_pct, is_charging, connectivity, network_type, ble_peers_nearby, gps_mode, bytes_sent_session, bytes_received_session, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-       ON CONFLICT (ride_id, user_id) DO UPDATE SET
-         battery_pct = COALESCE(EXCLUDED.battery_pct, device_status.battery_pct),
-         is_charging = COALESCE(EXCLUDED.is_charging, device_status.is_charging),
-         connectivity = EXCLUDED.connectivity,
-         network_type = COALESCE(EXCLUDED.network_type, device_status.network_type),
-         ble_peers_nearby = COALESCE(EXCLUDED.ble_peers_nearby, device_status.ble_peers_nearby),
-         gps_mode = COALESCE(EXCLUDED.gps_mode, device_status.gps_mode),
-         bytes_sent_session = COALESCE(EXCLUDED.bytes_sent_session, device_status.bytes_sent_session),
-         bytes_received_session = COALESCE(EXCLUDED.bytes_received_session, device_status.bytes_received_session),
-         updated_at = EXCLUDED.updated_at`,
-      [
-        rideId,
-        c.var.user.id,
-        ds.batteryPct ?? null,
-        ds.isCharging === undefined ? null : ds.isCharging ? 1 : 0,
-        ds.connectivity,
-        ds.networkType ?? null,
-        ds.blePeersNearby ?? 0,
-        ds.gpsMode ?? latest.trackingMode,
-        ds.bytesSentSession ?? 0,
-        ds.bytesReceivedSession ?? 0,
-        now,
-      ]
-    );
+    const device = parsed.data.deviceStatus;
+    const status = {
+      battery_pct: device.batteryPct,
+      is_charging: device.isCharging === undefined ? undefined : Number(device.isCharging),
+      connectivity: device.connectivity,
+      network_type: device.networkType,
+      ble_peers_nearby: device.blePeersNearby ?? 0,
+      gps_mode: device.gpsMode ?? latest.trackingMode,
+      bytes_sent_session: device.bytesSentSession ?? 0,
+      bytes_received_session: device.bytesReceivedSession ?? 0,
+      updated_at: now,
+    };
+    await orm.deviceStatus.upsert({
+      where: { ride_id_user_id: key },
+      create: { ...key, ...status },
+      update: status,
+    });
   }
 
   return c.json({

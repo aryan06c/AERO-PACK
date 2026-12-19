@@ -1,19 +1,41 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import os from 'node:os';
+import { databaseConnection } from './db/connection';
+import { Prisma } from './db/generated/client';
+import { getDb, getPrisma, withDatabase } from './db/index';
+import { seedDatabaseIfEmpty } from './db/seed';
 import { handleApiRequest } from './server';
 
-let directory: string;
+const testUrl = process.env.TEST_DATABASE_URL;
+const schema = 'aeropack_test_' + randomUUID().replaceAll('-', '');
+const integrationTest = (name: string, testFn: () => Promise<void>) =>
+  test(name, { skip: !testUrl && 'Set TEST_DATABASE_URL to run isolated PostgreSQL integration tests' }, testFn);
 
 test.before(async () => {
-  directory = await fs.mkdtemp(path.join(os.tmpdir(), 'aeropack-test-'));
-  process.env.AEROPACK_JSON_PATH = path.join(directory, 'data.json');
+  if (!testUrl) return;
+  const { url } = databaseConnection(testUrl, schema);
+  url.searchParams.set('schema', schema);
+  process.env.DATABASE_URL = url.toString();
+  const env = { ...process.env, DIRECT_URL: process.env.TEST_DIRECT_URL || '' };
+  // An absent local DIRECT_URL stays disabled for the test database.
+  const prismaPackage = createRequire(import.meta.url).resolve('prisma/package.json');
+  const cli = path.join(path.dirname(prismaPackage), 'build/index.js');
+  execFileSync(process.execPath, [cli, 'migrate', 'deploy'], { env, stdio: 'pipe' });
+  await withDatabase(() => seedDatabaseIfEmpty(getDb()), true);
 });
 
 test.after(async () => {
-  await fs.rm(directory, { recursive: true, force: true });
+  if (!testUrl) return;
+  const prisma = getPrisma();
+  try {
+    await prisma.$executeRaw(Prisma.sql`DROP SCHEMA IF EXISTS ${Prisma.raw('"' + schema + '"')} CASCADE`);
+  } finally {
+    await prisma.$disconnect();
+  }
 });
 
 async function api(pathName: string, opts: RequestInit = {}, token?: string) {
@@ -27,23 +49,24 @@ async function api(pathName: string, opts: RequestInit = {}, token?: string) {
   return { status: res.status, json };
 }
 
-test('Health endpoint reports OK and JSON storage', async () => {
+integrationTest('Health endpoint verifies PostgreSQL through Prisma', async () => {
   const res = await api('/api/health');
   assert.equal(res.status, 200);
   assert.equal(res.json.status, 'OK');
-  assert.equal(res.json.dbDriver, 'json');
+  assert.equal(res.json.dbDriver, 'postgresql');
+  assert.equal(res.json.orm, 'prisma');
   assert.equal((await api('/health')).status, 200);
 });
 
-test('Concurrent writes survive in the same JSON file and missing API routes return JSON', async () => {
-  const accounts = ['json-first@example.com', 'json-second@example.com'];
+integrationTest('Concurrent registrations persist in PostgreSQL and missing API routes return JSON', async () => {
+  const accounts = ['prisma-first@example.com', 'prisma-second@example.com'];
   const writes = await Promise.all(accounts.map((email) => api('/api/auth/register', {
     method: 'POST',
-    body: JSON.stringify({ email, password: 'local-test-password', fullName: 'JSON Test Rider' }),
+    body: JSON.stringify({ email, password: 'local-test-password', fullName: 'Prisma Test Rider' }),
   })));
   assert.deepEqual(writes.map(({ status }) => status), [201, 201]);
-  const { tables } = JSON.parse(await fs.readFile(process.env.AEROPACK_JSON_PATH!, 'utf8'));
-  const savedEmails = new Set(tables.users.map(({ email }: { email: string }) => email));
+  const saved = await getPrisma().user.findMany({ where: { email: { in: accounts } }, select: { email: true } });
+  const savedEmails = new Set(saved.map(({ email }) => email));
   assert(accounts.every((email) => savedEmails.has(email)));
 
   const missing = await api('/api/unknown');
@@ -51,7 +74,7 @@ test('Concurrent writes survive in the same JSON file and missing API routes ret
   assert.equal(missing.json.error, 'API route not found');
 });
 
-test('Leader & Member auth, ride creation, join by code, and role authorization', async () => {
+integrationTest('Leader & Member auth, ride creation, join by code, and role authorization', async () => {
   const leaderLogin = await api('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({ identifier: 'leader@aeropack.in', password: 'AeroPack@2026' }),
@@ -113,7 +136,7 @@ test('Leader & Member auth, ride creation, join by code, and role authorization'
   assert.equal(joined.json.joined, true);
 });
 
-test('Seeded AP-7021 ride route package, peloton, checkpoint duplicate protection, and SOS responder', async () => {
+integrationTest('Seeded AP-7021 ride route package, peloton, checkpoint duplicate protection, and SOS responder', async () => {
   const leaderLogin = await api('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({ identifier: 'leader@aeropack.in', password: 'AeroPack@2026' }),
@@ -140,6 +163,20 @@ test('Seeded AP-7021 ride route package, peloton, checkpoint duplicate protectio
   assert.equal(peloton.status, 200);
   const offlineRider = peloton.json.riders.find((r: { fullName: string }) => r.fullName.includes('Kabir'));
   assert.equal(offlineRider.pelotonStatus, 'OFFLINE');
+
+  const batch = {
+    method: 'POST',
+    body: JSON.stringify({
+      samples: [{ idempotencyKey: 'gps-postgres-1', lat: 18.785, lng: 73.3451, recordedAt: new Date().toISOString() }],
+      deviceStatus: { batteryPct: 79, isCharging: false },
+    }),
+  };
+  const firstBatch = await api(`/api/rides/${rideId}/locations/batch`, batch, memberToken);
+  assert.equal(firstBatch.status, 200);
+  assert.equal(firstBatch.json.insertedHistory, 1);
+  const repeatedBatch = await api(`/api/rides/${rideId}/locations/batch`, batch, memberToken);
+  assert.equal(repeatedBatch.status, 200);
+  assert.equal(repeatedBatch.json.insertedHistory, 0);
 
   // Checkpoint arrival & duplicate protection (Khopoli checkpoint id)
   const khopoliId = '55555555-5555-4555-8555-555555550004';
@@ -208,9 +245,15 @@ test('Seeded AP-7021 ride route package, peloton, checkpoint duplicate protectio
   const incidents = await api(`/api/rides/${rideId}/sos`, {}, leaderToken);
   assert.equal(incidents.status, 200);
   assert.ok(incidents.json.incidents.some(({ id }: { id: string }) => id === sos.json.sos.id));
+  const response = await api(`/api/rides/${rideId}/sos/${sos.json.sos.id}/respond`, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'RESOLVED' }),
+  }, leaderToken);
+  assert.equal(response.status, 200);
+  assert.equal(response.json.sos.status, 'RESOLVED');
 });
 
-test('Personal ride recording upsert, list, detail, and delete', async () => {
+integrationTest('Personal ride recording upsert, list, detail, and delete', async () => {
   const memberLogin = await api('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({ identifier: 'rohan@aeropack.in', password: 'AeroPack@2026' }),

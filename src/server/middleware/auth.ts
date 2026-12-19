@@ -73,23 +73,22 @@ export function requireRole(...allowed: UserRole[]): MiddlewareHandler<ApiEnv> {
 }
 
 export async function assertRideMembership(rideId: string, userId: string): Promise<{ isMember: boolean; roleInRide: string | null; isRideLeader: boolean }> {
-  const db = getDb();
-  const rideRes = await db.query<{ leader_id: string }>('SELECT leader_id FROM rides WHERE id = $1', [rideId]);
-  if (rideRes.rowCount === 0) {
-    return { isMember: false, roleInRide: null, isRideLeader: false };
-  }
-  const isRideLeader = rideRes.rows[0].leader_id === userId;
-  const memRes = await db.query<{ role_in_ride: string }>(
-    'SELECT role_in_ride FROM ride_members WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL',
-    [rideId, userId]
-  );
-  if (memRes.rowCount === 0) {
+  const { orm } = getDb();
+  const ride = await orm.ride.findUnique({ where: { id: rideId }, select: { leader_id: true } });
+  if (!ride) return { isMember: false, roleInRide: null, isRideLeader: false };
+
+  const isRideLeader = ride.leader_id === userId;
+  const member = await orm.rideMember.findUnique({
+    where: { ride_id_user_id: { ride_id: rideId, user_id: userId }, left_at: null },
+    select: { role_in_ride: true },
+  });
+  if (!member) {
     return { isMember: isRideLeader, roleInRide: isRideLeader ? 'LEADER' : null, isRideLeader };
   }
   return {
     isMember: true,
-    roleInRide: memRes.rows[0].role_in_ride,
-    isRideLeader: isRideLeader || memRes.rows[0].role_in_ride === 'LEADER',
+    roleInRide: member.role_in_ride,
+    isRideLeader: isRideLeader || member.role_in_ride === 'LEADER',
   };
 }
 
@@ -101,22 +100,15 @@ export async function writeAuditLog(params: {
   targetId?: string;
   metadata?: Record<string, unknown>;
 }): Promise<void> {
-  try {
-    const db = getDb();
-    await db.query(
-      `INSERT INTO audit_logs (actor_user_id, ride_id, action, target_type, target_id, metadata, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [
-        params.actorUserId ?? null,
-        params.rideId ?? null,
-        params.action,
-        params.targetType ?? null,
-        params.targetId ?? null,
-        JSON.stringify(params.metadata ?? {}),
-        new Date().toISOString(),
-      ]
-    );
-  } catch (err) {
-    console.error('[AeroPack] Failed to write audit log:', err);
-  }
+  await getDb().orm.auditLog.create({
+    data: {
+      actor_user_id: params.actorUserId ?? null,
+      ride_id: params.rideId ?? null,
+      action: params.action,
+      target_type: params.targetType ?? null,
+      target_id: params.targetId ?? null,
+      metadata: JSON.stringify(params.metadata ?? {}),
+      created_at: new Date().toISOString(),
+    },
+  });
 }

@@ -4,15 +4,13 @@ import { SafeAreaView } from '@/components/SafeAreaView';
 import { Shield, Users } from 'lucide-react';
 import { AeroColors, AeroRadius } from '@/constants/aeropack-theme';
 import { useAeroPack } from '@/context/AeroPackContext';
-import { AeroCard, OrangeButton, SecondaryButton, StatusBadge } from '@/components/aeropack/UiKit';
-
-const showDemo = process.env.NODE_ENV === 'development';
+import { AeroCard, OrangeButton, StatusBadge } from '@/components/aeropack/UiKit';
 
 export function AuthGate() {
   const { login, register, authError } = useAeroPack();
   const [mode, setMode] = useState<'LOGIN' | 'REGISTER'>('LOGIN');
-  const [identifier, setIdentifier] = useState(showDemo ? 'leader@aeropack.in' : '');
-  const [password, setPassword] = useState(showDemo ? 'AeroPack@2026' : '');
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [role, setRole] = useState<'LEADER' | 'MEMBER'>('MEMBER');
   const [busy, setBusy] = useState(false);
@@ -43,13 +41,6 @@ export function AuthGate() {
       password,
       role,
     });
-    setBusy(false);
-  };
-
-  const quickLogin = async (email: string) => {
-    setLocalErr(null);
-    setBusy(true);
-    await login(email, 'AeroPack@2026');
     setBusy(false);
   };
 
@@ -132,18 +123,6 @@ export function AuthGate() {
             <OrangeButton title={mode === 'LOGIN' ? 'Enter Active Ride' : 'Create Rider Account'} onPress={handleSubmit} />
           )}
         </AeroCard>
-
-        {showDemo && <AeroCard>
-          <Text style={styles.demoHeading}>Instant Ride #AP-7021 Access</Text>
-          <View style={styles.quickRow}>
-            <View style={{ flex: 1 }}>
-              <OrangeButton title="Leader: Aarav" compact onPress={() => quickLogin('leader@aeropack.in')} />
-            </View>
-            <View style={{ flex: 1 }}>
-              <SecondaryButton title="Member: Rohan" compact onPress={() => quickLogin('rohan@aeropack.in')} />
-            </View>
-          </View>
-        </AeroCard>}
       </View>
     </SafeAreaView>
   );
@@ -253,16 +232,5 @@ const styles = StyleSheet.create({
     color: AeroColors.danger,
     fontSize: 12,
     fontWeight: '700',
-  },
-  demoHeading: {
-    color: AeroColors.textSecondary,
-    fontSize: 12,
-    fontWeight: '800',
-    textTransform: 'uppercase',
-    letterSpacing: 0.6,
-  },
-  quickRow: {
-    flexDirection: 'row',
-    gap: 8,
   },
 });

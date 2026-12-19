@@ -146,43 +146,43 @@ sosAndCommsRouter.post('/:rideId/sos/:sosId/respond', requireAuth, async (c) => 
     return c.json({ error: 'Invalid SOS response payload' }, 400);
   }
 
-  const db = getDb();
+  const { orm } = getDb();
+  const incident = await orm.sosRequest.findUnique({ where: { id: sosId, ride_id: rideId } });
+  if (!incident) return c.json({ error: 'SOS incident not found' }, 404);
+
   const now = new Date().toISOString();
-  const nextStatus =
-    parsed.data.action === 'ACKNOWLEDGED'
-      ? 'ACKNOWLEDGED'
-      : parsed.data.action === 'EN_ROUTE'
-      ? 'RESPONDER_EN_ROUTE'
-      : 'RESOLVED';
+  const nextStatus = parsed.data.action === 'EN_ROUTE' ? 'RESPONDER_EN_ROUTE' : parsed.data.action;
+  await orm.sosResponse.create({
+    data: {
+      id: crypto.randomUUID(),
+      sos_id: sosId,
+      responder_id: c.var.user.id,
+      action: parsed.data.action,
+      eta_minutes: parsed.data.etaMinutes,
+      note: parsed.data.note,
+      created_at: now,
+    },
+  });
 
-  await db.query(
-    `INSERT INTO sos_responses (id, sos_id, responder_id, action, eta_minutes, note, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [crypto.randomUUID(), sosId, c.var.user.id, parsed.data.action, parsed.data.etaMinutes ?? null, parsed.data.note ?? null, now]
-  );
+  const sos = await orm.sosRequest.update({
+    where: { id: sosId, ride_id: rideId },
+    data: {
+      status: nextStatus,
+      assigned_responder_id: incident.assigned_responder_id ?? c.var.user.id,
+      acknowledged_at: nextStatus === 'RESOLVED' ? undefined : incident.acknowledged_at ?? now,
+      resolved_at: nextStatus === 'RESOLVED' ? now : undefined,
+    },
+  });
 
-  await db.query(
-    `UPDATE sos_requests SET
-       status = $1,
-       assigned_responder_id = COALESCE(assigned_responder_id, $2),
-       acknowledged_at = CASE WHEN $1 IN ('ACKNOWLEDGED', 'RESPONDER_EN_ROUTE') THEN COALESCE(acknowledged_at, $3) ELSE acknowledged_at END,
-       resolved_at = CASE WHEN $1 = 'RESOLVED' THEN $3 ELSE resolved_at END
-     WHERE id = $4 AND ride_id = $5`,
-    [nextStatus, c.var.user.id, now, sosId, rideId]
-  );
-
-  const sosRes = await db.query<{ rider_id: string }>('SELECT rider_id FROM sos_requests WHERE id = $1', [sosId]);
-  if (nextStatus === 'RESOLVED' && sosRes.rows[0]) {
-    await db.query(`UPDATE ride_members SET peloton_status = 'ACTIVE' WHERE ride_id = $1 AND user_id = $2`, [
-      rideId,
-      sosRes.rows[0].rider_id,
-    ]);
+  if (nextStatus === 'RESOLVED') {
+    await orm.rideMember.updateMany({
+      where: { ride_id: rideId, user_id: incident.rider_id },
+      data: { peloton_status: 'ACTIVE' },
+    });
   }
 
   await writeAuditLog({ actorUserId: c.var.user.id, rideId, action: `SOS_${nextStatus}`, targetType: 'SOS', targetId: sosId });
-
-  const updated = await db.query('SELECT * FROM sos_requests WHERE id = $1', [sosId]);
-  return c.json({ sos: updated.rows[0] });
+  return c.json({ sos });
 });
 
 const announcementSchema = z.object({

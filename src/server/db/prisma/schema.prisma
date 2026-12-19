@@ -1,0 +1,428 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id                         String  @id
+  email                      String? @unique
+  phone                      String? @unique
+  password_hash              String
+  full_name                  String
+  role                       String  @default("MEMBER")
+  avatar_url                 String?
+  is_verified                Int     @default(0)
+  verification_code          String?
+  emergency_contact_name     String?
+  emergency_contact_phone    String?
+  emergency_contact_relation String?
+  blood_group                String?
+  location_consent_at        String?
+  permissions_onboarded      Int     @default(0)
+  created_at                 String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+  updated_at                 String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  rides_by_leader                    Ride[]              @relation("rides_leader_id")
+  ride_members_by_user               RideMember[]        @relation("ride_members_user_id")
+  routes_by_created_by               Route[]             @relation("routes_created_by")
+  route_markers_by_created_by        RouteMarker[]       @relation("route_markers_created_by")
+  rider_locations_by_user            RiderLocation[]     @relation("rider_locations_user_id")
+  location_history_by_user           LocationHistory[]   @relation("location_history_user_id")
+  ride_events_by_user                RideEvent[]         @relation("ride_events_user_id")
+  sos_requests_by_rider              SosRequest[]        @relation("sos_requests_rider_id")
+  sos_requests_by_assigned_responder SosRequest[]        @relation("sos_requests_assigned_responder_id")
+  sos_responses_by_responder         SosResponse[]       @relation("sos_responses_responder_id")
+  checkpoint_arrivals_by_user        CheckpointArrival[] @relation("checkpoint_arrivals_user_id")
+  announcements_by_sender            Announcement[]      @relation("announcements_sender_id")
+  device_status_by_user              DeviceStatus[]      @relation("device_status_user_id")
+  audit_logs_by_actor_user           AuditLog[]          @relation("audit_logs_actor_user_id")
+  recorded_rides_by_user             RecordedRide[]      @relation("recorded_rides_user_id")
+
+  @@index([role], map: "idx_users_role")
+  @@map("users")
+}
+
+model Ride {
+  id                    String  @id
+  ride_code             String  @unique
+  title                 String
+  description           String?
+  start_location_name   String
+  destination_name      String
+  start_lat             Float?
+  start_lng             Float?
+  dest_lat              Float?
+  dest_lng              Float?
+  distance_km           Float   @default(0)
+  expected_duration_min Int     @default(0)
+  leader_id             String
+  status                String  @default("LOBBY")
+  scheduled_start_at    String?
+  started_at            String?
+  ended_at              String?
+  active_route_id       String?
+  max_participants      Int     @default(150)
+  created_at            String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+  updated_at            String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  leader                       User                @relation("rides_leader_id", fields: [leader_id], references: [id], onDelete: Restrict, onUpdate: NoAction)
+  ride_members_by_ride         RideMember[]        @relation("ride_members_ride_id")
+  routes_by_ride               Route[]             @relation("routes_ride_id")
+  checkpoints_by_ride          Checkpoint[]        @relation("checkpoints_ride_id")
+  route_markers_by_ride        RouteMarker[]       @relation("route_markers_ride_id")
+  rider_locations_by_ride      RiderLocation[]     @relation("rider_locations_ride_id")
+  location_history_by_ride     LocationHistory[]   @relation("location_history_ride_id")
+  ride_events_by_ride          RideEvent[]         @relation("ride_events_ride_id")
+  sos_requests_by_ride         SosRequest[]        @relation("sos_requests_ride_id")
+  checkpoint_arrivals_by_ride  CheckpointArrival[] @relation("checkpoint_arrivals_ride_id")
+  announcements_by_ride        Announcement[]      @relation("announcements_ride_id")
+  device_status_by_ride        DeviceStatus[]      @relation("device_status_ride_id")
+  audit_logs_by_ride           AuditLog[]          @relation("audit_logs_ride_id")
+  recorded_rides_by_group_ride RecordedRide[]      @relation("recorded_rides_group_ride_id")
+
+  @@index([ride_code], map: "idx_rides_code")
+  @@index([status], map: "idx_rides_status")
+  @@map("rides")
+}
+
+model RideMember {
+  id                            String  @id
+  ride_id                       String
+  user_id                       String
+  role_in_ride                  String  @default("MEMBER")
+  joined_at                     String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+  left_at                       String?
+  readiness_gps                 Int     @default(0)
+  readiness_background_location Int     @default(0)
+  readiness_offline_route       Int     @default(0)
+  readiness_bluetooth           Int     @default(0)
+  readiness_voice               Int     @default(0)
+  readiness_emergency_contact   Int     @default(0)
+  peloton_status                String  @default("READY")
+  location_sharing_enabled      Int     @default(1)
+
+  ride Ride @relation("ride_members_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  user User @relation("ride_members_user_id", fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([ride_id, user_id])
+  @@index([ride_id], map: "idx_ride_members_ride")
+  @@index([user_id], map: "idx_ride_members_user")
+  @@map("ride_members")
+}
+
+model Route {
+  id                String @id
+  ride_id           String
+  name              String
+  source_format     String @default("CUSTOM")
+  current_version   Int    @default(1)
+  published_version Int?
+  total_distance_km Float  @default(0)
+  elevation_gain_m  Float  @default(0)
+  created_by        String
+  created_at        String @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+  updated_at        String @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  ride                    Ride           @relation("routes_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  creator                 User           @relation("routes_created_by", fields: [created_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  route_versions_by_route RouteVersion[] @relation("route_versions_route_id")
+
+  @@map("routes")
+}
+
+model RouteVersion {
+  id                         String  @id
+  route_id                   String
+  version_number             Int
+  polyline_geojson           String
+  gpx_raw                    String?
+  turn_instructions          String  @default("[]")
+  offline_package_size_bytes Int     @default(0)
+  checksum                   String
+  is_published               Int     @default(0)
+  published_at               String?
+  created_at                 String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  route                        Route        @relation("route_versions_route_id", fields: [route_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  checkpoints_by_route_version Checkpoint[] @relation("checkpoints_route_version_id")
+
+  @@unique([route_id, version_number])
+  @@map("route_versions")
+}
+
+model Checkpoint {
+  id                     String  @id
+  ride_id                String
+  route_version_id       String?
+  sequence_order         Int
+  name                   String
+  checkpoint_type        String  @default("CHECKPOINT")
+  lat                    Float
+  lng                    Float
+  geofence_radius_m      Float   @default(80)
+  distance_from_start_km Float   @default(0)
+  dwell_seconds_required Int     @default(5)
+  target_eta_minutes     Int?
+  notes                  String?
+  created_at             String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  ride                              Ride                @relation("checkpoints_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  route_version                     RouteVersion?       @relation("checkpoints_route_version_id", fields: [route_version_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  checkpoint_arrivals_by_checkpoint CheckpointArrival[] @relation("checkpoint_arrivals_checkpoint_id")
+
+  @@index([ride_id, sequence_order], map: "idx_checkpoints_ride_seq")
+  @@map("checkpoints")
+}
+
+model RouteMarker {
+  id                     String  @id
+  ride_id                String
+  created_by             String
+  category               String
+  severity               String  @default("CAUTION")
+  title                  String
+  description            String?
+  lat                    Float
+  lng                    Float
+  distance_from_start_km Float?
+  is_active              Int     @default(1)
+  expires_at             String?
+  created_at             String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  ride    Ride @relation("route_markers_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  creator User @relation("route_markers_created_by", fields: [created_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([ride_id, is_active], map: "idx_route_markers_ride")
+  @@map("route_markers")
+}
+
+model RiderLocation {
+  ride_id                String
+  user_id                String
+  lat                    Float
+  lng                    Float
+  accuracy_m             Float?
+  speed_mps              Float?
+  heading_deg            Float?
+  altitude_m             Float?
+  route_progress_pct     Float? @default(0)
+  distance_from_leader_m Float? @default(0)
+  distance_from_route_m  Float? @default(0)
+  tracking_mode          String @default("NORMAL")
+  source                 String @default("GPS")
+  recorded_at            String
+  received_at            String @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  ride Ride @relation("rider_locations_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  user User @relation("rider_locations_user_id", fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([ride_id, user_id])
+  @@index([ride_id, recorded_at(sort: Desc)], map: "idx_rider_locations_recorded")
+  @@map("rider_locations")
+}
+
+model LocationHistory {
+  id              Int     @id @default(autoincrement())
+  ride_id         String
+  user_id         String
+  lat             Float
+  lng             Float
+  accuracy_m      Float?
+  speed_mps       Float?
+  heading_deg     Float?
+  source          String  @default("GPS")
+  idempotency_key String? @unique
+  recorded_at     String
+  received_at     String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  ride Ride @relation("location_history_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  user User @relation("location_history_user_id", fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([ride_id, user_id, recorded_at(sort: Desc)], map: "idx_location_history_ride_user")
+  @@map("location_history")
+}
+
+model RideEvent {
+  id                 String @id
+  idempotency_key    String @unique
+  ride_id            String
+  user_id            String
+  event_type         String
+  payload            String
+  client_created_at  String
+  server_received_at String @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  ride Ride @relation("ride_events_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  user User @relation("ride_events_user_id", fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([ride_id, server_received_at(sort: Desc)], map: "idx_ride_events_ride")
+  @@map("ride_events")
+}
+
+model SosRequest {
+  id                    String  @id
+  idempotency_key       String  @unique
+  ride_id               String
+  rider_id              String
+  lat                   Float
+  lng                   Float
+  accuracy_m            Float?
+  reason                String? @default("EMERGENCY_ASSISTANCE")
+  notes                 String?
+  status                String  @default("SENT")
+  assigned_responder_id String?
+  triggered_at          String
+  server_received_at    String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+  acknowledged_at       String?
+  resolved_at           String?
+
+  ride                 Ride          @relation("sos_requests_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  rider                User          @relation("sos_requests_rider_id", fields: [rider_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  assigned_responder   User?         @relation("sos_requests_assigned_responder_id", fields: [assigned_responder_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  sos_responses_by_sos SosResponse[] @relation("sos_responses_sos_id")
+
+  @@index([ride_id, status], map: "idx_sos_requests_ride_status")
+  @@map("sos_requests")
+}
+
+model SosResponse {
+  id           String  @id
+  sos_id       String
+  responder_id String
+  action       String
+  distance_m   Float?
+  eta_minutes  Int?
+  note         String?
+  created_at   String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  sos       SosRequest @relation("sos_responses_sos_id", fields: [sos_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  responder User       @relation("sos_responses_responder_id", fields: [responder_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@map("sos_responses")
+}
+
+model CheckpointArrival {
+  id                String @id
+  idempotency_key   String @unique
+  ride_id           String
+  checkpoint_id     String
+  user_id           String
+  arrived_at        String
+  dwell_seconds     Int    @default(0)
+  observation_count Int    @default(1)
+  rank_position     Int?
+  verified          Int    @default(1)
+  created_at        String @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  ride       Ride       @relation("checkpoint_arrivals_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  checkpoint Checkpoint @relation("checkpoint_arrivals_checkpoint_id", fields: [checkpoint_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  user       User       @relation("checkpoint_arrivals_user_id", fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([checkpoint_id, user_id])
+  @@index([checkpoint_id, arrived_at(sort: Asc)], map: "idx_checkpoint_arrivals_cp")
+  @@map("checkpoint_arrivals")
+}
+
+model Announcement {
+  id            String @id
+  ride_id       String
+  sender_id     String
+  category      String @default("TEXT")
+  priority      Int    @default(3)
+  title         String
+  message       String
+  voice_enabled Int    @default(1)
+  created_at    String @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  ride   Ride @relation("announcements_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  sender User @relation("announcements_sender_id", fields: [sender_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([ride_id, created_at(sort: Desc)], map: "idx_announcements_ride")
+  @@map("announcements")
+}
+
+model DeviceStatus {
+  ride_id                String
+  user_id                String
+  battery_pct            Int?
+  is_charging            Int?
+  connectivity           String  @default("ONLINE")
+  network_type           String?
+  ble_peers_nearby       Int     @default(0)
+  gps_mode               String  @default("NORMAL")
+  bytes_sent_session     Int     @default(0)
+  bytes_received_session Int     @default(0)
+  app_version            String?
+  updated_at             String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  ride Ride @relation("device_status_ride_id", fields: [ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  user User @relation("device_status_user_id", fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@id([ride_id, user_id])
+  @@map("device_status")
+}
+
+model AuditLog {
+  id            Int     @id @default(autoincrement())
+  actor_user_id String?
+  ride_id       String?
+  action        String
+  target_type   String?
+  target_id     String?
+  metadata      String  @default("{}")
+  created_at    String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  actor_user User? @relation("audit_logs_actor_user_id", fields: [actor_user_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  ride       Ride? @relation("audit_logs_ride_id", fields: [ride_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
+
+  @@index([created_at(sort: Desc)], map: "idx_audit_logs_created")
+  @@map("audit_logs")
+}
+
+model RecordedRide {
+  id                    String  @id
+  user_id               String
+  group_ride_id         String?
+  title                 String
+  start_time            String
+  finish_time           String?
+  active_duration_sec   Int     @default(0)
+  total_distance_meters Float   @default(0)
+  average_speed_kmh     Float   @default(0)
+  maximum_speed_kmh     Float?
+  elevation_gain_m      Float?
+  status                String  @default("FINISHED")
+  hide_endpoints        Int     @default(1)
+  hide_rider_name       Int     @default(0)
+  created_at            String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+  updated_at            String  @default(dbgenerated("to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC'), 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')"))
+
+  user                                   User                 @relation("recorded_rides_user_id", fields: [user_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  group_ride                             Ride?                @relation("recorded_rides_group_ride_id", fields: [group_ride_id], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  recorded_route_points_by_recorded_ride RecordedRoutePoint[] @relation("recorded_route_points_recorded_ride_id")
+
+  @@index([user_id, start_time(sort: Desc)], map: "idx_recorded_rides_user")
+  @@map("recorded_rides")
+}
+
+model RecordedRoutePoint {
+  id               String @id
+  recorded_ride_id String
+  latitude         Float
+  longitude        Float
+  altitude         Float?
+  accuracy         Float?
+  speed            Float?
+  recorded_at      String
+  sequence_number  Int
+
+  recorded_ride RecordedRide @relation("recorded_route_points_recorded_ride_id", fields: [recorded_ride_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([recorded_ride_id, sequence_number])
+  @@index([recorded_ride_id, sequence_number(sort: Asc)], map: "idx_recorded_points_ride_seq")
+  @@map("recorded_route_points")
+}

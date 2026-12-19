@@ -2,7 +2,8 @@
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
-import { withJsonStore } from './db/json-store';
+import { getDb, retryableDatabaseError, withDatabase } from './db/index';
+import { Prisma } from './db/generated/client';
 import type { ApiEnv } from './middleware/auth';
 import { adminRouter } from './routes/admin';
 import { authRouter } from './routes/auth';
@@ -35,13 +36,17 @@ app.use('/api/*', bodyLimit({
   onError: (c) => c.json({ error: 'Request body is too large' }, 413),
 }));
 
-app.on('GET', ['/api/health', '/health'], (c) => c.json({
-  service: 'aeropack-backend',
-  status: 'OK',
-  dbDriver: 'json',
-  realtime: 'polling',
-  timestamp: new Date().toISOString(),
-}));
+app.on('GET', ['/api/health', '/health'], async (c) => {
+  await getDb().orm.user.findFirst({ select: { id: true } });
+  return c.json({
+    service: 'aeropack-backend',
+    status: 'OK',
+    dbDriver: 'postgresql',
+    orm: 'prisma',
+    realtime: 'polling',
+    timestamp: new Date().toISOString(),
+  });
+});
 
 app.route('/api/auth', authRouter);
 app.route('/api/rides', ridesRouter);
@@ -54,9 +59,19 @@ app.notFound((c) => c.json({ error: 'API route not found' }, 404));
 
 app.onError((error, c) => {
   if (error instanceof SyntaxError) return c.json({ error: 'Invalid JSON request body' }, 400);
-  console.error('[AeroPack] API error:', error);
+  if (retryableDatabaseError(error)) throw error;
+  if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+    return c.json({ error: 'A record with those details already exists' }, 409);
+  }
+  console.error('[AeroPack] API error:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : error.name);
   return c.json({ error: 'Internal server error' }, 500);
 });
+
+class RollbackResponse extends Error {
+  constructor(readonly response: Response) {
+    super('An unsuccessful API mutation must be rolled back');
+  }
+}
 
 export async function handleApiRequest(request: Request) {
   try {
@@ -80,9 +95,25 @@ export async function handleApiRequest(request: Request) {
         headers: { 'Retry-After': String(Math.ceil((windowStarted + rateWindowMs - now) / 1000)) },
       });
     }
-    return await withJsonStore(request, async (current) => app.fetch(current));
+    const write = !['GET', 'HEAD'].includes(request.method);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        return await withDatabase(async () => {
+          const response = await app.fetch(request.clone());
+          if (write && response.status >= 400) throw new RollbackResponse(response);
+          return response;
+        }, write);
+      } catch (error) {
+        if (error instanceof RollbackResponse) return error.response;
+        if (!retryableDatabaseError(error)) throw error;
+      }
+    }
+    return Response.json({ error: 'Concurrent update. Please retry.' }, {
+      status: 409,
+      headers: { 'Cache-Control': 'no-store' },
+    });
   } catch (error) {
-    console.error('[AeroPack] JSON storage unavailable:', error);
+    console.error('[AeroPack] Database request failed:', error instanceof Prisma.PrismaClientKnownRequestError ? error.code : 'connection or configuration error');
     return Response.json({ error: 'AeroPack data service is unavailable' }, {
       status: 503,
       headers: { 'Cache-Control': 'no-store' },

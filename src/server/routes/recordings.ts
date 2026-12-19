@@ -36,111 +36,102 @@ const upsertRecordingSchema = z.object({
 });
 
 recordingsRouter.post('/', requireAuth, async (c) => {
-  const parsed = upsertRecordingSchema.safeParse((await c.req.json()));
+  const parsed = upsertRecordingSchema.safeParse(await c.req.json());
   if (!parsed.success) {
     return c.json({ error: 'Invalid recording payload', details: parsed.error.flatten() }, 400);
   }
 
   const d = parsed.data;
-  const db = getDb();
-  const now = new Date().toISOString();
-
-  await db.query(
-    `INSERT INTO recorded_rides (
-      id, user_id, group_ride_id, title, start_time, finish_time, active_duration_sec,
-      total_distance_meters, average_speed_kmh, maximum_speed_kmh, elevation_gain_m,
-      status, hide_endpoints, hide_rider_name, created_at, updated_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-    ON CONFLICT (id) DO UPDATE SET
-      title = EXCLUDED.title,
-      finish_time = EXCLUDED.finish_time,
-      active_duration_sec = EXCLUDED.active_duration_sec,
-      total_distance_meters = EXCLUDED.total_distance_meters,
-      average_speed_kmh = EXCLUDED.average_speed_kmh,
-      maximum_speed_kmh = EXCLUDED.maximum_speed_kmh,
-      elevation_gain_m = EXCLUDED.elevation_gain_m,
-      status = EXCLUDED.status,
-      hide_endpoints = EXCLUDED.hide_endpoints,
-      hide_rider_name = EXCLUDED.hide_rider_name,
-      updated_at = EXCLUDED.updated_at`,
-    [
-      d.id,
-      c.var.user.id,
-      d.groupRideId ?? null,
-      d.title,
-      d.startTime,
-      d.finishTime ?? null,
-      d.activeDurationSec,
-      d.totalDistanceMeters,
-      d.averageSpeedKmh,
-      d.maximumSpeedKmh ?? null,
-      d.elevationGainM ?? null,
-      d.status,
-      d.hideEndpoints ? 1 : 0,
-      d.hideRiderName ? 1 : 0,
-      now,
-      now,
-    ]
-  );
-
-  for (const pt of d.points) {
-    await db.query(
-      `INSERT INTO recorded_route_points (
-        id, recorded_ride_id, latitude, longitude, altitude, accuracy, speed, recorded_at, sequence_number
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-      ON CONFLICT (recorded_ride_id, sequence_number) DO NOTHING`,
-      [
-        pt.id || crypto.randomUUID(),
-        d.id,
-        pt.latitude,
-        pt.longitude,
-        pt.altitude ?? null,
-        pt.accuracy ?? null,
-        pt.speed ?? null,
-        pt.timestamp,
-        pt.sequenceNumber,
-      ]
-    );
+  const { orm } = getDb();
+  const userId = c.var.user.id;
+  const existing = await orm.recordedRide.findUnique({ where: { id: d.id }, select: { user_id: true } });
+  if (existing && existing.user_id !== userId) {
+    return c.json({ error: 'Recorded ride not found' }, 404);
   }
 
-  const saved = await db.query('SELECT * FROM recorded_rides WHERE id = $1 AND user_id = $2', [d.id, c.var.user.id]);
-  return c.json({ recording: saved.rows[0], syncedPoints: d.points.length }, 201);
+  const now = new Date().toISOString();
+  const update = {
+    title: d.title,
+    finish_time: d.finishTime ?? null,
+    active_duration_sec: d.activeDurationSec,
+    total_distance_meters: d.totalDistanceMeters,
+    average_speed_kmh: d.averageSpeedKmh,
+    maximum_speed_kmh: d.maximumSpeedKmh ?? null,
+    elevation_gain_m: d.elevationGainM ?? null,
+    status: d.status,
+    hide_endpoints: Number(d.hideEndpoints),
+    hide_rider_name: Number(d.hideRiderName),
+    updated_at: now,
+  };
+
+  const recording = await orm.recordedRide.upsert({
+    where: { id: d.id, user_id: userId },
+    create: {
+      ...update,
+      id: d.id,
+      user_id: userId,
+      group_ride_id: d.groupRideId ?? null,
+      start_time: d.startTime,
+      created_at: now,
+    },
+    update,
+  });
+
+  for (let offset = 0; offset < d.points.length; offset += 1000) {
+    await orm.recordedRoutePoint.createMany({
+      data: d.points.slice(offset, offset + 1000).map((point) => ({
+        id: point.id || crypto.randomUUID(),
+        recorded_ride_id: recording.id,
+        latitude: point.latitude,
+        longitude: point.longitude,
+        altitude: point.altitude ?? null,
+        accuracy: point.accuracy ?? null,
+        speed: point.speed ?? null,
+        recorded_at: point.timestamp,
+        sequence_number: point.sequenceNumber,
+      })),
+      skipDuplicates: true,
+    });
+  }
+
+  return c.json({ recording, syncedPoints: d.points.length }, 201);
 });
 
 recordingsRouter.get('/', requireAuth, async (c) => {
-  const db = getDb();
-  const ridesRes = await db.query(
-    `SELECT rr.*,
-      (SELECT COUNT(*) FROM recorded_route_points rp WHERE rp.recorded_ride_id = rr.id) as point_count
-     FROM recorded_rides rr
-     WHERE rr.user_id = $1
-     ORDER BY rr.start_time DESC
-     LIMIT 100`,
-    [c.var.user.id]
-  );
-  return c.json({ recordings: ridesRes.rows });
+  const { orm } = getDb();
+  const recordings = await orm.recordedRide.findMany({
+    where: { user_id: c.var.user.id },
+    orderBy: { start_time: 'desc' },
+    take: 100,
+    include: { _count: { select: { recorded_route_points_by_recorded_ride: true } } },
+  });
+  return c.json({
+    recordings: recordings.map(({ _count, ...recording }) => ({
+      ...recording,
+      point_count: _count.recorded_route_points_by_recorded_ride,
+    })),
+  });
 });
 
 recordingsRouter.get('/:recordingId', requireAuth, async (c) => {
-  const recordingId = String(c.req.param('recordingId'));
-  const db = getDb();
-  const rideRes = await db.query('SELECT * FROM recorded_rides WHERE id = $1 AND user_id = $2', [recordingId, c.var.user.id]);
-  if (rideRes.rowCount === 0) {
-    return c.json({ error: 'Recorded ride not found' }, 404);
-  }
-  const pointsRes = await db.query(
-    'SELECT * FROM recorded_route_points WHERE recorded_ride_id = $1 ORDER BY sequence_number ASC',
-    [recordingId]
-  );
-  return c.json({ recording: rideRes.rows[0], points: pointsRes.rows });
+  const { orm } = getDb();
+  const recording = await orm.recordedRide.findUnique({
+    where: { id: c.req.param('recordingId'), user_id: c.var.user.id },
+  });
+  if (!recording) return c.json({ error: 'Recorded ride not found' }, 404);
+
+  const points = await orm.recordedRoutePoint.findMany({
+    where: { recorded_ride_id: recording.id },
+    orderBy: { sequence_number: 'asc' },
+  });
+  return c.json({ recording, points });
 });
 
 recordingsRouter.delete('/:recordingId', requireAuth, async (c) => {
-  const recordingId = String(c.req.param('recordingId'));
-  const db = getDb();
-  const result = await db.query('DELETE FROM recorded_rides WHERE id = $1 AND user_id = $2', [recordingId, c.var.user.id]);
-  if (result.rowCount === 0) {
-    return c.json({ error: 'Recorded ride not found' }, 404);
-  }
+  const { orm } = getDb();
+  const { count } = await orm.recordedRide.deleteMany({
+    where: { id: c.req.param('recordingId'), user_id: c.var.user.id },
+  });
+  if (!count) return c.json({ error: 'Recorded ride not found' }, 404);
   return c.json({ deleted: true });
 });

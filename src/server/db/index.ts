@@ -1,105 +1,82 @@
 ﻿import { AsyncLocalStorage } from 'node:async_hooks';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { PrismaPg } from '@prisma/adapter-pg';
+import { databaseConnection } from './connection';
+import { Prisma, PrismaClient } from './generated/client';
 
 export interface QueryResult<T = Record<string, unknown>> {
   rows: T[];
   rowCount: number;
 }
 
-type JsonRow = Record<string, string | number | null>;
+const globalClients = globalThis as typeof globalThis & { aeroPackPrisma?: PrismaClient };
 
-export interface DatabaseSnapshot {
-  version: 1;
-  tables: Record<string, JsonRow[]>;
-}
+export function getPrisma() {
+  if (!globalClients.aeroPackPrisma) {
+    const connectionString = process.env.DATABASE_URL;
+    if (!connectionString) throw new Error('DATABASE_URL is required');
 
-function quoteIdentifier(value: string) {
-  return '"' + value.replaceAll('"', '""') + '"';
-}
-
-function normalizeParam(value: unknown): SQLInputValue {
-  if (value === undefined || value === null) return null;
-  if (typeof value === 'boolean') return Number(value);
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'object' && !(value instanceof Uint8Array)) return JSON.stringify(value);
-  return value as SQLInputValue;
+    const { url, schema } = databaseConnection(connectionString);
+    if (url.hostname.endsWith('.neon.tech') && url.searchParams.get('sslmode') === 'require') {
+      url.searchParams.set('sslmode', 'verify-full');
+    }
+    const adapter = new PrismaPg({
+      connectionString: url.toString(),
+      enableChannelBinding: true,
+      max: 5,
+      connectionTimeoutMillis: 10_000,
+      idleTimeoutMillis: 30_000,
+    }, { schema });
+    globalClients.aeroPackPrisma = new PrismaClient({ adapter });
+  }
+  return globalClients.aeroPackPrisma;
 }
 
 export class DbClient {
-  private readonly db: DatabaseSync;
+  constructor(readonly orm: Prisma.TransactionClient) {}
 
-  constructor(filename = ':memory:', readOnly = false) {
-    this.db = new DatabaseSync(filename, { readOnly });
-  }
+  // Existing ride analytics use positional parameters. Bind every value through Prisma.
+  async query<T = Record<string, unknown>>(source: string, params: unknown[] = []): Promise<QueryResult<T>> {
+    const segments = source.split(/\$(\d+)/);
+    const strings = segments.filter((_, index) => index % 2 === 0);
+    const values = segments.filter((_, index) => index % 2 === 1).map((index) => params[Number(index) - 1] ?? null);
+    const sql = Prisma.sql(strings, ...values);
 
-  async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<QueryResult<T>> {
-    const stmt = this.db.prepare(sql);
-    const bindings = Object.fromEntries(params.map((value, index) => ['$' + (index + 1), normalizeParam(value)]));
-    if (stmt.columns().length) {
-      const rows = stmt.all(bindings) as T[];
+    if (/^\s*(SELECT|WITH)\b/i.test(source) || /\bRETURNING\b/i.test(source)) {
+      const result = await this.orm.$queryRaw<Record<string, unknown>[]>(sql);
+      const rows = result.map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [
+        key, typeof value === 'bigint' ? Number(value) : value,
+      ]))) as T[];
       return { rows, rowCount: rows.length };
     }
-    return { rows: [], rowCount: Number(stmt.run(bindings).changes) };
-  }
 
-  exec(sql: string) {
-    this.db.exec(sql);
-  }
-
-  close() {
-    this.db.close();
-  }
-
-  get changeCount(): number {
-    return this.db.prepare('SELECT total_changes() AS count').get()?.count as number;
-  }
-
-  private tableNames(): string[] {
-    return this.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY rowid")
-      .all().map(({ name }) => String(name));
-  }
-
-  snapshot(): DatabaseSnapshot {
-    const tables = Object.fromEntries(this.tableNames().map((name) => [
-      name,
-      this.db.prepare('SELECT * FROM ' + quoteIdentifier(name)).all().map((row) => ({ ...row })) as JsonRow[],
-    ]));
-    return { version: 1, tables };
-  }
-
-  restore(snapshot: DatabaseSnapshot) {
-    if (snapshot.version !== 1 || !snapshot.tables || typeof snapshot.tables !== 'object') {
-      throw new Error('Unsupported JSON database format');
-    }
-
-    this.db.exec('BEGIN; PRAGMA defer_foreign_keys = ON;');
-    try {
-      for (const table of this.tableNames()) {
-        const rows = snapshot.tables[table];
-        if (!rows?.length) continue;
-        const columns = Object.keys(rows[0]);
-        const stmt = this.db.prepare(
-          'INSERT INTO ' + quoteIdentifier(table) + ' (' + columns.map(quoteIdentifier).join(', ') +
-          ') VALUES (' + columns.map(() => '?').join(', ') + ')',
-        );
-        for (const row of rows) stmt.run(...columns.map((column) => row[column]));
-      }
-      this.db.exec('COMMIT;');
-    } catch (error) {
-      this.db.exec('ROLLBACK;');
-      throw error;
-    }
+    return { rows: [], rowCount: await this.orm.$executeRaw(sql) };
   }
 }
 
 const requestDatabase = new AsyncLocalStorage<DbClient>();
 
-export function withDatabase<T>(db: DbClient, operation: () => T): T {
-  return requestDatabase.run(db, operation);
+export function getDb() {
+  const db = requestDatabase.getStore();
+  if (!db) throw new Error('Prisma accessed outside a database transaction');
+  return db;
 }
 
-export function getDb(): DbClient {
-  const db = requestDatabase.getStore();
-  if (!db) throw new Error('AeroPack database accessed outside an API request');
-  return db;
+export async function withDatabase<T>(operation: () => Promise<T>, write = false): Promise<T> {
+  const prisma = getPrisma();
+  const { schema } = databaseConnection(process.env.DATABASE_URL!);
+
+  return prisma.$transaction(async (tx) => {
+    // SET LOCAL lasts only for this transaction, including on Neon's transaction pooler.
+    await tx.$queryRaw`SELECT set_config('search_path', ${schema}, true)`;
+    return requestDatabase.run(new DbClient(tx), operation);
+  }, {
+    isolationLevel: write ? Prisma.TransactionIsolationLevel.Serializable : Prisma.TransactionIsolationLevel.ReadCommitted,
+    maxWait: 10_000,
+    timeout: 20_000,
+  });
+}
+
+export function retryableDatabaseError(error: unknown) {
+  return error instanceof Prisma.PrismaClientKnownRequestError &&
+    (error.code === 'P2034' || (error.code === 'P2010' && ['40001', '40P01'].includes(String(error.meta?.code))));
 }
