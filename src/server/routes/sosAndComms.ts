@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Hono } from 'hono';
+import type { ApiEnv } from '../middleware/auth';
 import { z } from 'zod';
-import { getDb } from '../db/index.js';
-import { assertRideMembership, requireAuth, writeAuditLog, type AuthenticatedRequest } from '../middleware/auth.js';
-import { publishToRideTopic } from '../realtime/hub.js';
-import { findClosestEligibleResponder } from '../services/peloton.js';
+import { getDb } from '../db/index';
+import { assertRideMembership, requireAuth, writeAuditLog } from '../middleware/auth';
+import { findClosestEligibleResponder } from '../services/peloton';
 
-export const sosAndCommsRouter = Router();
+export const sosAndCommsRouter = new Hono<ApiEnv>({ strict: false });
 
 const sosCreateSchema = z.object({
   idempotencyKey: z.string().min(4).max(120),
@@ -18,18 +18,16 @@ const sosCreateSchema = z.object({
   triggeredAt: z.string(),
 });
 
-sosAndCommsRouter.post('/:rideId/sos', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
+sosAndCommsRouter.post('/:rideId/sos', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
   if (!check.isMember) {
-    res.status(403).json({ error: 'Only ride participants can trigger SOS' });
-    return;
+    return c.json({ error: 'Only ride participants can trigger SOS' }, 403);
   }
 
-  const parsed = sosCreateSchema.safeParse(req.body);
+  const parsed = sosCreateSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid SOS payload', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid SOS payload', details: parsed.error.flatten() }, 400);
   }
 
   const d = parsed.data;
@@ -37,12 +35,11 @@ sosAndCommsRouter.post('/:rideId/sos', requireAuth, async (req: AuthenticatedReq
 
   const existing = await db.query('SELECT * FROM sos_requests WHERE idempotency_key = $1', [d.idempotencyKey]);
   if (existing.rowCount > 0) {
-    res.status(200).json({ sos: existing.rows[0], duplicate: true });
-    return;
+    return c.json({ sos: existing.rows[0], duplicate: true }, 200);
   }
 
   const sosId = crypto.randomUUID();
-  const responder = await findClosestEligibleResponder(rideId, req.user!.id, { lat: d.lat, lng: d.lng });
+  const responder = await findClosestEligibleResponder(rideId, c.var.user.id, { lat: d.lat, lng: d.lng });
   const initialStatus = responder ? 'RESPONDER_ASSIGNED' : 'SENT';
   const now = new Date().toISOString();
 
@@ -53,7 +50,7 @@ sosAndCommsRouter.post('/:rideId/sos', requireAuth, async (req: AuthenticatedReq
       sosId,
       d.idempotencyKey,
       rideId,
-      req.user!.id,
+      c.var.user.id,
       d.lat,
       d.lng,
       d.accuracyM ?? null,
@@ -82,9 +79,9 @@ sosAndCommsRouter.post('/:rideId/sos', requireAuth, async (req: AuthenticatedReq
     );
   }
 
-  await db.query(`UPDATE ride_members SET peloton_status = 'SOS' WHERE ride_id = $1 AND user_id = $2`, [rideId, req.user!.id]);
+  await db.query(`UPDATE ride_members SET peloton_status = 'SOS' WHERE ride_id = $1 AND user_id = $2`, [rideId, c.var.user.id]);
   await writeAuditLog({
-    actorUserId: req.user!.id,
+    actorUserId: c.var.user.id,
     rideId,
     action: 'SOS_TRIGGERED',
     targetType: 'SOS',
@@ -102,24 +99,18 @@ sosAndCommsRouter.post('/:rideId/sos', requireAuth, async (req: AuthenticatedReq
     [sosId]
   );
 
-  publishToRideTopic(rideId, 'sos', 'SOS_CREATED', {
-    sos: sosRecord.rows[0],
-    assignedResponder: responder,
-  });
-
-  res.status(201).json({
+  return c.json({
     sos: sosRecord.rows[0],
     assignedResponder: responder,
     serverAcknowledgedAt: now,
-  });
+  }, 201);
 });
 
-sosAndCommsRouter.get('/:rideId/sos', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isMember && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only ride participants can view SOS incidents' });
-    return;
+sosAndCommsRouter.get('/:rideId/sos', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isMember && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only ride participants can view SOS incidents' }, 403);
   }
 
   const db = getDb();
@@ -133,7 +124,7 @@ sosAndCommsRouter.get('/:rideId/sos', requireAuth, async (req: AuthenticatedRequ
      ORDER BY sr.server_received_at DESC`,
     [rideId]
   );
-  res.json({ incidents: rows.rows });
+  return c.json({ incidents: rows.rows });
 });
 
 const respondSchema = z.object({
@@ -142,19 +133,17 @@ const respondSchema = z.object({
   etaMinutes: z.number().int().min(1).max(240).optional(),
 });
 
-sosAndCommsRouter.post('/:rideId/sos/:sosId/respond', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const sosId = String(req.params.sosId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isMember && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only ride participants or admins can respond to SOS' });
-    return;
+sosAndCommsRouter.post('/:rideId/sos/:sosId/respond', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const sosId = String(c.req.param('sosId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isMember && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only ride participants or admins can respond to SOS' }, 403);
   }
 
-  const parsed = respondSchema.safeParse(req.body);
+  const parsed = respondSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid SOS response payload' });
-    return;
+    return c.json({ error: 'Invalid SOS response payload' }, 400);
   }
 
   const db = getDb();
@@ -169,7 +158,7 @@ sosAndCommsRouter.post('/:rideId/sos/:sosId/respond', requireAuth, async (req: A
   await db.query(
     `INSERT INTO sos_responses (id, sos_id, responder_id, action, eta_minutes, note, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [crypto.randomUUID(), sosId, req.user!.id, parsed.data.action, parsed.data.etaMinutes ?? null, parsed.data.note ?? null, now]
+    [crypto.randomUUID(), sosId, c.var.user.id, parsed.data.action, parsed.data.etaMinutes ?? null, parsed.data.note ?? null, now]
   );
 
   await db.query(
@@ -179,7 +168,7 @@ sosAndCommsRouter.post('/:rideId/sos/:sosId/respond', requireAuth, async (req: A
        acknowledged_at = CASE WHEN $1 IN ('ACKNOWLEDGED', 'RESPONDER_EN_ROUTE') THEN COALESCE(acknowledged_at, $3) ELSE acknowledged_at END,
        resolved_at = CASE WHEN $1 = 'RESOLVED' THEN $3 ELSE resolved_at END
      WHERE id = $4 AND ride_id = $5`,
-    [nextStatus, req.user!.id, now, sosId, rideId]
+    [nextStatus, c.var.user.id, now, sosId, rideId]
   );
 
   const sosRes = await db.query<{ rider_id: string }>('SELECT rider_id FROM sos_requests WHERE id = $1', [sosId]);
@@ -190,11 +179,10 @@ sosAndCommsRouter.post('/:rideId/sos/:sosId/respond', requireAuth, async (req: A
     ]);
   }
 
-  await writeAuditLog({ actorUserId: req.user!.id, rideId, action: `SOS_${nextStatus}`, targetType: 'SOS', targetId: sosId });
-  publishToRideTopic(rideId, 'sos', 'SOS_UPDATED', { sosId, status: nextStatus, responderId: req.user!.id, responderName: req.user!.fullName, updatedAt: now });
+  await writeAuditLog({ actorUserId: c.var.user.id, rideId, action: `SOS_${nextStatus}`, targetType: 'SOS', targetId: sosId });
 
   const updated = await db.query('SELECT * FROM sos_requests WHERE id = $1', [sosId]);
-  res.json({ sos: updated.rows[0] });
+  return c.json({ sos: updated.rows[0] });
 });
 
 const announcementSchema = z.object({
@@ -205,18 +193,16 @@ const announcementSchema = z.object({
   voiceEnabled: z.boolean().default(true),
 });
 
-sosAndCommsRouter.post('/:rideId/announcements', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isRideLeader && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only the Ride Leader can broadcast announcements' });
-    return;
+sosAndCommsRouter.post('/:rideId/announcements', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isRideLeader && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only the Ride Leader can broadcast announcements' }, 403);
   }
 
-  const parsed = announcementSchema.safeParse(req.body);
+  const parsed = announcementSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid announcement payload', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid announcement payload', details: parsed.error.flatten() }, 400);
   }
   const d = parsed.data;
   const db = getDb();
@@ -226,19 +212,18 @@ sosAndCommsRouter.post('/:rideId/announcements', requireAuth, async (req: Authen
   await db.query(
     `INSERT INTO announcements (id, ride_id, sender_id, category, priority, title, message, voice_enabled, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [id, rideId, req.user!.id, d.category, d.priority, d.title, d.message, d.voiceEnabled ? 1 : 0, now]
+    [id, rideId, c.var.user.id, d.category, d.priority, d.title, d.message, d.voiceEnabled ? 1 : 0, now]
   );
 
   const row = await db.query(
     `SELECT a.*, u.full_name as sender_name FROM announcements a JOIN users u ON u.id = a.sender_id WHERE a.id = $1`,
     [id]
   );
-  publishToRideTopic(rideId, 'alerts', 'ANNOUNCEMENT', row.rows[0]);
-  res.status(201).json({ announcement: row.rows[0] });
+  return c.json({ announcement: row.rows[0] }, 201);
 });
 
-sosAndCommsRouter.get('/:rideId/announcements', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
+sosAndCommsRouter.get('/:rideId/announcements', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
   const db = getDb();
   const rows = await db.query(
     `SELECT a.*, u.full_name as sender_name
@@ -248,5 +233,5 @@ sosAndCommsRouter.get('/:rideId/announcements', requireAuth, async (req: Authent
      ORDER BY a.created_at DESC LIMIT 50`,
     [rideId]
   );
-  res.json({ announcements: rows.rows });
+  return c.json({ announcements: rows.rows });
 });

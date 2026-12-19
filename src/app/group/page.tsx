@@ -11,7 +11,7 @@ import { AeroCard, AppHeader, StatusBadge } from '@/components/aeropack/UiKit';
 
 export default function GroupStatusScreen() {
   const router = useAeroRouter();
-  const { user, activeRide, peloton, wsConnected, isOfflineFallback, refreshRideData } = useAeroPack();
+  const { user, activeRide, peloton, rideDataConnected, refreshRideData } = useAeroPack();
 
   const isLeader = user?.role === 'LEADER' || user?.role === 'ADMIN';
 
@@ -40,7 +40,7 @@ export default function GroupStatusScreen() {
         <AppHeader
           title="GROUP STATUS"
           subtitle={activeRide ? `#${activeRide.ride_code} · Peloton Formation` : 'No Ride'}
-          connected={!isOfflineFallback && wsConnected}
+          connected={rideDataConnected}
           rightAction={
             <Pressable onPress={refreshRideData} style={styles.refreshBtn} accessibilityLabel="Refresh peloton">
               <RefreshCw size={16} color={AeroColors.orange} />

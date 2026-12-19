@@ -1,13 +1,12 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Hono } from 'hono';
+import type { ApiEnv } from '../middleware/auth';
 import { z } from 'zod';
-import { getDb } from '../db/index.js';
-import { assertRideMembership, requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
-import { publishToRideTopic } from '../realtime/hub.js';
-import { computePelotonSummary } from '../services/peloton.js';
-import { haversineMeters, projectOntoRoute, type LatLng } from '../utils/geo.js';
+import { getDb } from '../db/index';
+import { assertRideMembership, requireAuth } from '../middleware/auth';
+import { haversineMeters, projectOntoRoute, type LatLng } from '../utils/geo';
 
-export const telemetryRouter = Router();
+export const telemetryRouter = new Hono<ApiEnv>({ strict: false });
 
 const locationSampleSchema = z.object({
   idempotencyKey: z.string().min(4).max(120).optional(),
@@ -58,25 +57,22 @@ async function getActiveRoutePoints(rideId: string): Promise<LatLng[]> {
   return coords.map((c) => ({ lng: c[0], lat: c[1], ele: c[2] }));
 }
 
-telemetryRouter.post('/:rideId/locations/batch', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
+telemetryRouter.post('/:rideId/locations/batch', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
   if (!check.isMember) {
-    res.status(403).json({ error: 'Only ride participants can submit telemetry' });
-    return;
+    return c.json({ error: 'Only ride participants can submit telemetry' }, 403);
   }
 
-  const parsed = batchSchema.safeParse(req.body);
+  const parsed = batchSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid telemetry batch', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid telemetry batch', details: parsed.error.flatten() }, 400);
   }
 
   const db = getDb();
   const rideRes = await db.query<{ status: string }>('SELECT status FROM rides WHERE id = $1', [rideId]);
   if (rideRes.rows[0]?.status === 'ENDED') {
-    res.status(400).json({ error: 'Ride has ended; location sharing is disabled' });
-    return;
+    return c.json({ error: 'Ride has ended; location sharing is disabled' }, 400);
   }
 
   const routePoints = await getActiveRoutePoints(rideId);
@@ -86,13 +82,13 @@ telemetryRouter.post('/:rideId/locations/batch', requireAuth, async (req: Authen
 
   let insertedHistory = 0;
   for (const s of samples) {
-    const idem = s.idempotencyKey || `${rideId}:${req.user!.id}:${s.recordedAt}`;
+    const idem = s.idempotencyKey || `${rideId}:${c.var.user.id}:${s.recordedAt}`;
     const existing = await db.query('SELECT id FROM location_history WHERE idempotency_key = $1', [idem]);
     if (existing.rowCount === 0) {
       await db.query(
         `INSERT INTO location_history (ride_id, user_id, lat, lng, accuracy_m, speed_mps, heading_deg, source, idempotency_key, recorded_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-        [rideId, req.user!.id, s.lat, s.lng, s.accuracyM ?? null, s.speedMps ?? null, s.headingDeg ?? null, s.source, idem, s.recordedAt]
+        [rideId, c.var.user.id, s.lat, s.lng, s.accuracyM ?? null, s.speedMps ?? null, s.headingDeg ?? null, s.source, idem, s.recordedAt]
       );
       insertedHistory++;
     }
@@ -120,7 +116,7 @@ telemetryRouter.post('/:rideId/locations/batch', requireAuth, async (req: Authen
        received_at = EXCLUDED.received_at`,
     [
       rideId,
-      req.user!.id,
+      c.var.user.id,
       latest.lat,
       latest.lng,
       latest.accuracyM ?? null,
@@ -153,7 +149,7 @@ telemetryRouter.post('/:rideId/locations/batch', requireAuth, async (req: Authen
          updated_at = EXCLUDED.updated_at`,
       [
         rideId,
-        req.user!.id,
+        c.var.user.id,
         ds.batteryPct ?? null,
         ds.isCharging === undefined ? null : ds.isCharging ? 1 : 0,
         ds.connectivity,
@@ -167,17 +163,7 @@ telemetryRouter.post('/:rideId/locations/batch', requireAuth, async (req: Authen
     );
   }
 
-  const summary = await computePelotonSummary(rideId);
-  const mySnapshot = summary.riders.find((r) => r.userId === req.user!.id);
-  publishToRideTopic(rideId, 'locations', 'RIDER_LOCATION_UPDATED', mySnapshot ?? { userId: req.user!.id, lat: latest.lat, lng: latest.lng });
-  publishToRideTopic(rideId, 'peloton', 'PELOTON_SUMMARY', {
-    activeRiders: summary.activeRiders,
-    fallingBehindRiders: summary.fallingBehindRiders,
-    offlineRiders: summary.offlineRiders,
-    fragmentationSpreadM: summary.fragmentationSpreadM,
-  });
-
-  res.json({
+  return c.json({
     accepted: samples.length,
     insertedHistory,
     routeProgressPct: proj.progressPct,
@@ -262,50 +248,45 @@ async function recordCheckpointArrival(params: {
   }
 
   const finalRow = await db.query('SELECT * FROM checkpoint_arrivals WHERE id = $1', [arrivalId]);
-  publishToRideTopic(params.rideId, 'checkpoints', 'CHECKPOINT_ARRIVAL', finalRow.rows[0]);
   return { status: 'RECORDED', arrival: finalRow.rows[0], distanceM };
 }
 
-telemetryRouter.post('/:rideId/checkpoints/:checkpointId/arrive', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const checkpointId = String(req.params.checkpointId);
-  const check = await assertRideMembership(rideId, req.user!.id);
+telemetryRouter.post('/:rideId/checkpoints/:checkpointId/arrive', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const checkpointId = String(c.req.param('checkpointId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
   if (!check.isMember) {
-    res.status(403).json({ error: 'Only ride participants can check in at checkpoints' });
-    return;
+    return c.json({ error: 'Only ride participants can check in at checkpoints' }, 403);
   }
 
-  const parsed = arrivalSchema.safeParse(req.body);
+  const parsed = arrivalSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid checkpoint arrival payload', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid checkpoint arrival payload', details: parsed.error.flatten() }, 400);
   }
 
   try {
     const result = await recordCheckpointArrival({
       rideId,
       checkpointId,
-      userId: req.user!.id,
+      userId: c.var.user.id,
       data: parsed.data,
     });
     if (result.status === 'OUT_OF_GEOFENCE') {
-      res.status(422).json({ error: 'Rider is outside checkpoint geofence', distanceM: result.distanceM });
-      return;
+      return c.json({ error: 'Rider is outside checkpoint geofence', distanceM: result.distanceM }, 422);
     }
-    res.status(result.status === 'RECORDED' ? 201 : 200).json(result);
+    return c.json(result, result.status === 'RECORDED' ? 201 : 200);
   } catch (err) {
-    res.status(404).json({ error: (err as Error).message });
+    return c.json({ error: (err as Error).message }, 404);
   }
 });
 
-telemetryRouter.get('/:rideId/leaderboard', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
+telemetryRouter.get('/:rideId/leaderboard', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
   const db = getDb();
 
   const rideRes = await db.query<{ distance_km: number; title: string }>('SELECT distance_km, title FROM rides WHERE id = $1', [rideId]);
   if (rideRes.rowCount === 0) {
-    res.status(404).json({ error: 'Ride not found' });
-    return;
+    return c.json({ error: 'Ride not found' }, 404);
   }
   const totalDistanceKm = Number(rideRes.rows[0].distance_km || 0);
 
@@ -398,7 +379,7 @@ telemetryRouter.get('/:rideId/leaderboard', requireAuth, async (req: Authenticat
       })),
   }));
 
-  res.json({
+  return c.json({
     rideId,
     totalDistanceKm,
     overallRankings: rankedOverall,
@@ -418,18 +399,16 @@ const syncQueueSchema = z.object({
   ),
 });
 
-telemetryRouter.post('/:rideId/sync', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
+telemetryRouter.post('/:rideId/sync', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
   if (!check.isMember) {
-    res.status(403).json({ error: 'Only ride members can sync ride events' });
-    return;
+    return c.json({ error: 'Only ride members can sync ride events' }, 403);
   }
 
-  const parsed = syncQueueSchema.safeParse(req.body);
+  const parsed = syncQueueSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid sync batch', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid sync batch', details: parsed.error.flatten() }, 400);
   }
 
   const db = getDb();
@@ -448,7 +427,7 @@ telemetryRouter.post('/:rideId/sync', requireAuth, async (req: AuthenticatedRequ
         const cpRes = await recordCheckpointArrival({
           rideId,
           checkpointId: cpId,
-          userId: req.user!.id,
+          userId: c.var.user.id,
           data: {
             idempotencyKey: ev.idempotencyKey,
             lat: Number(ev.payload.lat),
@@ -470,7 +449,7 @@ telemetryRouter.post('/:rideId/sync', requireAuth, async (req: AuthenticatedRequ
           [
             mkId,
             rideId,
-            req.user!.id,
+            c.var.user.id,
             String(ev.payload.category || 'HAZARD_OTHER'),
             String(ev.payload.severity || 'CAUTION'),
             String(ev.payload.title || 'Rider Hazard Report'),
@@ -480,7 +459,6 @@ telemetryRouter.post('/:rideId/sync', requireAuth, async (req: AuthenticatedRequ
             ev.clientCreatedAt,
           ]
         );
-        publishToRideTopic(rideId, 'alerts', 'MARKER_ADDED', { id: mkId, title: ev.payload.title, lat: ev.payload.lat, lng: ev.payload.lng });
       } else if (ev.eventType === 'LOCATION_POINT') {
         await db.query(
           `INSERT INTO location_history (ride_id, user_id, lat, lng, accuracy_m, speed_mps, heading_deg, source, idempotency_key, recorded_at)
@@ -488,7 +466,7 @@ telemetryRouter.post('/:rideId/sync', requireAuth, async (req: AuthenticatedRequ
            ON CONFLICT (idempotency_key) DO NOTHING`,
           [
             rideId,
-            req.user!.id,
+            c.var.user.id,
             Number(ev.payload.lat),
             Number(ev.payload.lng),
             ev.payload.accuracyM ? Number(ev.payload.accuracyM) : null,
@@ -504,7 +482,7 @@ telemetryRouter.post('/:rideId/sync', requireAuth, async (req: AuthenticatedRequ
       await db.query(
         `INSERT INTO ride_events (id, idempotency_key, ride_id, user_id, event_type, payload, client_created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [crypto.randomUUID(), ev.idempotencyKey, rideId, req.user!.id, ev.eventType, JSON.stringify(ev.payload), ev.clientCreatedAt]
+        [crypto.randomUUID(), ev.idempotencyKey, rideId, c.var.user.id, ev.eventType, JSON.stringify(ev.payload), ev.clientCreatedAt]
       );
       results.push({ idempotencyKey: ev.idempotencyKey, status: 'SYNCED' });
     } catch (err) {
@@ -512,5 +490,5 @@ telemetryRouter.post('/:rideId/sync', requireAuth, async (req: AuthenticatedRequ
     }
   }
 
-  res.json({ results });
+  return c.json({ results });
 });

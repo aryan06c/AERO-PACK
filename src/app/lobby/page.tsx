@@ -20,8 +20,7 @@ export default function PreRideLobbyScreen() {
     participants,
     routePackage,
     downloadProgress,
-    wsConnected,
-    isOfflineFallback,
+    rideDataConnected,
     selectRide,
     refreshRideData,
     downloadOfflineRoute,
@@ -77,7 +76,7 @@ export default function PreRideLobbyScreen() {
         <AppHeader
           title="PRE-RIDE LOBBY"
           subtitle={activeRide ? `#${activeRide.ride_code} · ${activeRide.status}` : 'Staging'}
-          connected={!isOfflineFallback && wsConnected}
+          connected={rideDataConnected}
           onBack={() => router.back()}
         />
 

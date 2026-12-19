@@ -25,7 +25,7 @@ import { AppHeader, SecondaryButton } from '@/components/aeropack/UiKit';
 
 export default function MoreSettingsScreen() {
   const router = useAeroRouter();
-  const { user, activeRide, wsConnected, isOfflineFallback, settings, routePackage, logout } = useAeroPack();
+  const { user, activeRide, rideDataConnected, settings, routePackage, logout } = useAeroPack();
   const isLeader = user?.role === 'LEADER' || user?.role === 'ADMIN';
 
   const rows = [
@@ -118,7 +118,7 @@ export default function MoreSettingsScreen() {
         <AppHeader
           title="MORE"
           subtitle={`${user?.fullName ?? 'Rider'} · ${user?.role ?? 'MEMBER'}`}
-          connected={!isOfflineFallback && wsConnected}
+          connected={rideDataConnected}
         />
 
         {/* Compact 2-Column Icon Grid */}

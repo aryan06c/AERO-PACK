@@ -1,5 +1,5 @@
-import { getDb } from '../db/index.js';
-import { haversineMeters, type LatLng } from '../utils/geo.js';
+import { getDb } from '../db/index';
+import { haversineMeters, type LatLng } from '../utils/geo';
 
 export type LocationFreshness = 'LIVE' | 'LAST_SEEN' | 'OFFLINE' | 'LOCATION_UNAVAILABLE';
 export type PelotonStatus = 'READY' | 'ACTIVE' | 'ON_ROUTE' | 'FALLING_BEHIND' | 'STOPPED' | 'OFFLINE' | 'SOS';

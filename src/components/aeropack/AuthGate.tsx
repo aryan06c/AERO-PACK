@@ -6,11 +6,13 @@ import { AeroColors, AeroRadius } from '@/constants/aeropack-theme';
 import { useAeroPack } from '@/context/AeroPackContext';
 import { AeroCard, OrangeButton, SecondaryButton, StatusBadge } from '@/components/aeropack/UiKit';
 
+const showDemo = process.env.NODE_ENV === 'development';
+
 export function AuthGate() {
   const { login, register, authError } = useAeroPack();
   const [mode, setMode] = useState<'LOGIN' | 'REGISTER'>('LOGIN');
-  const [identifier, setIdentifier] = useState('leader@aeropack.in');
-  const [password, setPassword] = useState('AeroPack@2026');
+  const [identifier, setIdentifier] = useState(showDemo ? 'leader@aeropack.in' : '');
+  const [password, setPassword] = useState(showDemo ? 'AeroPack@2026' : '');
   const [fullName, setFullName] = useState('');
   const [role, setRole] = useState<'LEADER' | 'MEMBER'>('MEMBER');
   const [busy, setBusy] = useState(false);
@@ -131,7 +133,7 @@ export function AuthGate() {
           )}
         </AeroCard>
 
-        <AeroCard>
+        {showDemo && <AeroCard>
           <Text style={styles.demoHeading}>Instant Ride #AP-7021 Access</Text>
           <View style={styles.quickRow}>
             <View style={{ flex: 1 }}>
@@ -141,7 +143,7 @@ export function AuthGate() {
               <SecondaryButton title="Member: Rohan" compact onPress={() => quickLogin('rohan@aeropack.in')} />
             </View>
           </View>
-        </AeroCard>
+        </AeroCard>}
       </View>
     </SafeAreaView>
   );

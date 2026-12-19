@@ -1,49 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import fs from 'node:fs';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { WebSocket } from 'ws';
-import { createDbClient, setDbForTesting } from './db/index.js';
-import { createAeroPackApp } from './server.js';
-import { initRealtimeHub } from './realtime/hub.js';
+import { handleApiRequest } from './server';
 
-let server: http.Server;
-let baseUrl: string;
-let wsUrl: string;
-let tempDbPath: string;
+let directory: string;
 
 test.before(async () => {
-  tempDbPath = path.join(os.tmpdir(), `aeropack-test-${Date.now()}.db`);
-  const db = createDbClient({ driver: 'sqlite', sqlitePath: tempDbPath });
-  setDbForTesting(db);
-
-  const app = await createAeroPackApp();
-  server = http.createServer(app);
-  initRealtimeHub(server);
-
-  await new Promise<void>((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      if (addr && typeof addr === 'object') {
-        baseUrl = `http://127.0.0.1:${addr.port}`;
-        wsUrl = `ws://127.0.0.1:${addr.port}/ws`;
-      }
-      resolve();
-    });
-  });
+  directory = await fs.mkdtemp(path.join(os.tmpdir(), 'aeropack-test-'));
+  process.env.AEROPACK_JSON_PATH = path.join(directory, 'data.json');
 });
 
 test.after(async () => {
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  if (fs.existsSync(tempDbPath)) {
-    try {
-      fs.unlinkSync(tempDbPath);
-    } catch {
-      // ignore cleanup lock on windows
-    }
-  }
+  await fs.rm(directory, { recursive: true, force: true });
 });
 
 async function api(pathName: string, opts: RequestInit = {}, token?: string) {
@@ -52,16 +22,33 @@ async function api(pathName: string, opts: RequestInit = {}, token?: string) {
     ...(opts.headers as Record<string, string> | undefined),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${baseUrl}${pathName}`, { ...opts, headers });
+  const res = await handleApiRequest(new Request(`http://localhost${pathName}`, { ...opts, headers }));
   const json = await res.json();
   return { status: res.status, json };
 }
 
-test('Health endpoint reports OK and SQLite driver', async () => {
-  const res = await api('/health');
+test('Health endpoint reports OK and JSON storage', async () => {
+  const res = await api('/api/health');
   assert.equal(res.status, 200);
   assert.equal(res.json.status, 'OK');
-  assert.equal(res.json.dbDriver, 'sqlite');
+  assert.equal(res.json.dbDriver, 'json');
+  assert.equal((await api('/health')).status, 200);
+});
+
+test('Concurrent writes survive in the same JSON file and missing API routes return JSON', async () => {
+  const accounts = ['json-first@example.com', 'json-second@example.com'];
+  const writes = await Promise.all(accounts.map((email) => api('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ email, password: 'local-test-password', fullName: 'JSON Test Rider' }),
+  })));
+  assert.deepEqual(writes.map(({ status }) => status), [201, 201]);
+  const { tables } = JSON.parse(await fs.readFile(process.env.AEROPACK_JSON_PATH!, 'utf8'));
+  const savedEmails = new Set(tables.users.map(({ email }: { email: string }) => email));
+  assert(accounts.every((email) => savedEmails.has(email)));
+
+  const missing = await api('/api/unknown');
+  assert.equal(missing.status, 404);
+  assert.equal(missing.json.error, 'API route not found');
 });
 
 test('Leader & Member auth, ride creation, join by code, and role authorization', async () => {
@@ -198,16 +185,7 @@ test('Seeded AP-7021 ride route package, peloton, checkpoint duplicate protectio
   assert.equal(lb.status, 200);
   assert.ok(lb.json.overallRankings.length >= 5);
 
-  // SOS triggers closest eligible responder assignment & WebSocket notification
-  const ws = new WebSocket(`${wsUrl}?token=${encodeURIComponent(leaderToken)}`);
-  await new Promise<void>((resolve, reject) => {
-    ws.on('open', () => {
-      ws.send(JSON.stringify({ type: 'SUBSCRIBE', topics: [`rides/${rideId}/sos`] }));
-      resolve();
-    });
-    ws.on('error', reject);
-  });
-
+  // SOS assigns a responder and is visible to other ride members.
   const sos = await api(
     `/api/rides/${rideId}/sos`,
     {
@@ -227,7 +205,9 @@ test('Seeded AP-7021 ride route package, peloton, checkpoint duplicate protectio
   assert.ok(sos.json.assignedResponder);
   assert.equal(sos.json.sos.status, 'RESPONDER_ASSIGNED');
 
-  ws.close();
+  const incidents = await api(`/api/rides/${rideId}/sos`, {}, leaderToken);
+  assert.equal(incidents.status, 200);
+  assert.ok(incidents.json.incidents.some(({ id }: { id: string }) => id === sos.json.sos.id));
 });
 
 test('Personal ride recording upsert, list, detail, and delete', async () => {

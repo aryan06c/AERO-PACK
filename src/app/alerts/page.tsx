@@ -27,8 +27,7 @@ export default function AlertsScreen() {
     markers,
     sosIncidents,
     peloton,
-    wsConnected,
-    isOfflineFallback,
+    rideDataConnected,
     refreshRideData,
   } = useAeroPack();
 
@@ -137,7 +136,7 @@ export default function AlertsScreen() {
         <AppHeader
           title="ALERTS"
           subtitle={activeRide ? `#${activeRide.ride_code} · Hazards & Comms` : 'No Ride'}
-          connected={!isOfflineFallback && wsConnected}
+          connected={rideDataConnected}
         />
 
         {feedback ? (

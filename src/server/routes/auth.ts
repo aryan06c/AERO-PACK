@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
-import { Router } from 'express';
+import { Hono } from 'hono';
+import type { ApiEnv } from '../middleware/auth';
 import { z } from 'zod';
-import { getDb } from '../db/index.js';
-import { requireAuth, signAuthToken, writeAuditLog, type AuthenticatedRequest, type UserRole } from '../middleware/auth.js';
+import { getDb } from '../db/index';
+import { requireAuth, signAuthToken, writeAuditLog, type UserRole } from '../middleware/auth';
 
-export const authRouter = Router();
+export const authRouter = new Hono<ApiEnv>({ strict: false });
 
 const registerSchema = z.object({
   email: z.string().email().optional(),
@@ -22,11 +23,10 @@ const registerSchema = z.object({
   message: 'Either email or phone number is required',
 });
 
-authRouter.post('/register', async (req, res) => {
-  const parsed = registerSchema.safeParse(req.body);
+authRouter.post('/register', async (c) => {
+  const parsed = registerSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Validation failed', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Validation failed', details: parsed.error.flatten() }, 400);
   }
   const data = parsed.data;
   const db = getDb();
@@ -34,15 +34,13 @@ authRouter.post('/register', async (req, res) => {
   if (data.email) {
     const existing = await db.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [data.email]);
     if (existing.rowCount > 0) {
-      res.status(409).json({ error: 'An account with this email already exists' });
-      return;
+      return c.json({ error: 'An account with this email already exists' }, 409);
     }
   }
   if (data.phone) {
     const existing = await db.query('SELECT id FROM users WHERE phone = $1', [data.phone]);
     if (existing.rowCount > 0) {
-      res.status(409).json({ error: 'An account with this phone already exists' });
-      return;
+      return c.json({ error: 'An account with this phone already exists' }, 409);
     }
   }
 
@@ -83,7 +81,7 @@ authRouter.post('/register', async (req, res) => {
 
   await writeAuditLog({ actorUserId: userId, action: 'USER_REGISTERED', targetType: 'USER', targetId: userId, metadata: { role: data.role } });
 
-  res.status(201).json({
+  return c.json({
     token,
     user: {
       ...authUser,
@@ -94,7 +92,7 @@ authRouter.post('/register', async (req, res) => {
       bloodGroup: data.bloodGroup ?? null,
       permissionsOnboarded: false,
     },
-  });
+  }, 201);
 });
 
 const loginSchema = z.object({
@@ -102,11 +100,10 @@ const loginSchema = z.object({
   password: z.string().min(1),
 });
 
-authRouter.post('/login', async (req, res) => {
-  const parsed = loginSchema.safeParse(req.body);
+authRouter.post('/login', async (c) => {
+  const parsed = loginSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid credentials payload' });
-    return;
+    return c.json({ error: 'Invalid credentials payload' }, 400);
   }
   const { identifier, password } = parsed.data;
   const db = getDb();
@@ -131,15 +128,13 @@ authRouter.post('/login', async (req, res) => {
   );
 
   if (userRes.rowCount === 0) {
-    res.status(401).json({ error: 'Invalid email/phone or password' });
-    return;
+    return c.json({ error: 'Invalid email/phone or password' }, 401);
   }
 
   const row = userRes.rows[0];
   const valid = await bcrypt.compare(password, row.password_hash);
   if (!valid) {
-    res.status(401).json({ error: 'Invalid email/phone or password' });
-    return;
+    return c.json({ error: 'Invalid email/phone or password' }, 401);
   }
 
   const authUser = {
@@ -151,7 +146,7 @@ authRouter.post('/login', async (req, res) => {
   };
   const token = signAuthToken(authUser);
 
-  res.json({
+  return c.json({
     token,
     user: {
       ...authUser,
@@ -166,39 +161,36 @@ authRouter.post('/login', async (req, res) => {
   });
 });
 
-authRouter.post('/verify', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const code = String(req.body?.code || '').trim();
+authRouter.post('/verify', requireAuth, async (c) => {
+  const code = String((await c.req.json<{ code?: unknown }>())?.code || '').trim();
   if (!code) {
-    res.status(400).json({ error: 'Verification code is required' });
-    return;
+    return c.json({ error: 'Verification code is required' }, 400);
   }
   const db = getDb();
-  const userRes = await db.query<{ verification_code: string | null }>('SELECT verification_code FROM users WHERE id = $1', [req.user!.id]);
+  const userRes = await db.query<{ verification_code: string | null }>('SELECT verification_code FROM users WHERE id = $1', [c.var.user.id]);
   const stored = userRes.rows[0]?.verification_code;
   if (!stored || stored !== code) {
-    res.status(400).json({ error: 'Invalid verification code' });
-    return;
+    return c.json({ error: 'Invalid verification code' }, 400);
   }
   await db.query('UPDATE users SET is_verified = 1, verification_code = NULL, updated_at = $1 WHERE id = $2', [
     new Date().toISOString(),
-    req.user!.id,
+    c.var.user.id,
   ]);
-  res.json({ verified: true });
+  return c.json({ verified: true });
 });
 
-authRouter.get('/me', requireAuth, async (req: AuthenticatedRequest, res) => {
+authRouter.get('/me', requireAuth, async (c) => {
   const db = getDb();
   const userRes = await db.query(
     `SELECT id, email, phone, full_name, role, avatar_url, is_verified, emergency_contact_name, emergency_contact_phone, emergency_contact_relation, blood_group, location_consent_at, permissions_onboarded, created_at
      FROM users WHERE id = $1`,
-    [req.user!.id]
+    [c.var.user.id]
   );
   if (userRes.rowCount === 0) {
-    res.status(404).json({ error: 'User not found' });
-    return;
+    return c.json({ error: 'User not found' }, 404);
   }
   const u = userRes.rows[0];
-  res.json({
+  return c.json({
     id: u.id,
     email: u.email,
     phone: u.phone,
@@ -227,11 +219,10 @@ const profileUpdateSchema = z.object({
   locationConsentAccepted: z.boolean().optional(),
 });
 
-authRouter.patch('/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const parsed = profileUpdateSchema.safeParse(req.body);
+authRouter.patch('/profile', requireAuth, async (c) => {
+  const parsed = profileUpdateSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid profile fields', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid profile fields', details: parsed.error.flatten() }, 400);
   }
   const d = parsed.data;
   const db = getDb();
@@ -259,9 +250,9 @@ authRouter.patch('/profile', requireAuth, async (req: AuthenticatedRequest, res)
       d.permissionsOnboarded === undefined ? null : d.permissionsOnboarded ? 1 : 0,
       d.locationConsentAccepted ? 1 : 0,
       now,
-      req.user!.id,
+      c.var.user.id,
     ]
   );
 
-  res.json({ updated: true });
+  return c.json({ updated: true });
 });

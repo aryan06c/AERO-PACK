@@ -1,7 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   aeroApi,
-  getWebSocketUrl,
   type AnnouncementRecord,
   type AuthUser,
   type LeaderboardResponse,
@@ -78,7 +77,7 @@ interface AeroPackContextValue {
   pendingSos: ActiveSosBannerState | null;
   downloadProgress: number | null;
   isOfflineFallback: boolean;
-  wsConnected: boolean;
+  rideDataConnected: boolean;
   lastSyncAt: string | null;
   pendingSyncCount: number;
   settings: AeroSettings;
@@ -130,7 +129,6 @@ export function AeroPackProvider({ children }: { children: React.ReactNode }) {
   const [pendingSos, setPendingSos] = useState<ActiveSosBannerState | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const [isOfflineFallback, setIsOfflineFallback] = useState(false);
-  const [wsConnected, setWsConnected] = useState(false);
   const [lastSyncAt, setLastSyncAt] = useState<string | null>(null);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [settings, setSettings] = useState<AeroSettings>(DEFAULT_SETTINGS);
@@ -138,7 +136,6 @@ export function AeroPackProvider({ children }: { children: React.ReactNode }) {
   const [gpsFeedback, setGpsFeedback] = useState<string | null>(null);
   const [simStepIdx, setSimStepIdx] = useState(4);
 
-  const wsRef = useRef<WebSocket | null>(null);
   const lastAnnouncementIdRef = useRef<string | null>(null);
 
   const adaptiveSchedule = getAdaptiveSchedule({
@@ -333,47 +330,27 @@ export function AeroPackProvider({ children }: { children: React.ReactNode }) {
   }, [token, activeRideId, flushOfflineQueue, refreshQueueCount, settings.leaderBroadcastVoice, settings.voiceGuidance]);
 
   useEffect(() => {
-    refreshRideData();
-  }, [refreshRideData]);
-
-  useEffect(() => {
     if (!token || !activeRideId) return;
-    let closedByCleanup = false;
-    const ws = new WebSocket(`${getWebSocketUrl()}?token=${encodeURIComponent(token)}`);
-    wsRef.current = ws;
+    let refreshing = false;
 
-    ws.onopen = () => {
-      setWsConnected(true);
-      ws.send(
-        JSON.stringify({
-          type: 'SUBSCRIBE',
-          topics: [
-            `rides/${activeRideId}/locations`,
-            `rides/${activeRideId}/alerts`,
-            `rides/${activeRideId}/sos`,
-            `rides/${activeRideId}/peloton`,
-            `rides/${activeRideId}/checkpoints`,
-          ],
-        })
-      );
+    const poll = async () => {
+      if (refreshing || document.visibilityState === 'hidden') return;
+      refreshing = true;
+      try {
+        await refreshRideData();
+      } finally {
+        refreshing = false;
+      }
     };
 
-    ws.onmessage = () => {
-      refreshRideData();
-    };
-
-    ws.onclose = () => {
-      if (!closedByCleanup) setWsConnected(false);
-    };
-    ws.onerror = () => {
-      setWsConnected(false);
-    };
-
+    void poll();
+    const interval = window.setInterval(poll, 15_000);
+    window.addEventListener('online', poll);
+    document.addEventListener('visibilitychange', poll);
     return () => {
-      closedByCleanup = true;
-      ws.close();
-      wsRef.current = null;
-      setWsConnected(false);
+      window.clearInterval(interval);
+      window.removeEventListener('online', poll);
+      document.removeEventListener('visibilitychange', poll);
     };
   }, [token, activeRideId, refreshRideData]);
 
@@ -647,7 +624,7 @@ export function AeroPackProvider({ children }: { children: React.ReactNode }) {
         pendingSos,
         downloadProgress,
         isOfflineFallback,
-        wsConnected,
+        rideDataConnected: Boolean(lastSyncAt) && !isOfflineFallback,
         lastSyncAt,
         pendingSyncCount,
         settings,

@@ -1,9 +1,7 @@
-import dotenv from 'dotenv';
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
-import { getDb, type DbClient } from './index.js';
-import { runMigrations } from './schema.js';
-import { computeElevationGainM, computePolylineDistanceKm, generateTurnInstructions, type LatLng } from '../utils/geo.js';
+import type { DbClient } from './index';
+import { computeElevationGainM, computePolylineDistanceKm, generateTurnInstructions, type LatLng } from '../utils/geo';
 
 // Realistic Pune -> Mumbai (160 km) cycling corridor waypoints
 const PUNE_MUMBAI_POINTS: LatLng[] = [
@@ -308,20 +306,4 @@ export async function seedDatabaseIfEmpty(db: DbClient): Promise<void> {
       now,
     ]
   );
-}
-
-// Allow running directly via pnpm db:seed.
-const isDirect = process.argv[1]?.endsWith('seed.ts') || process.argv[1]?.endsWith('seed.js');
-if (isDirect) {
-  (async () => {
-    dotenv.config({ path: ['.env.local', '.env'] });
-    const db = getDb();
-    await runMigrations(db);
-    await seedDatabaseIfEmpty(db);
-    console.log('[AeroPack] Seed complete (Ride AP-7021 Pune -> Mumbai ready).');
-    await db.close();
-  })().catch((err) => {
-    console.error('[AeroPack] Seed failed:', err);
-    process.exit(1);
-  });
 }

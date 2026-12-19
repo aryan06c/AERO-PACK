@@ -1,9 +1,4 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import type { DbClient } from './index.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+import type { DbClient } from './index';
 
 const SQLITE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
@@ -313,12 +308,6 @@ CREATE TABLE IF NOT EXISTS recorded_route_points (
 CREATE INDEX IF NOT EXISTS idx_recorded_points_ride_seq ON recorded_route_points(recorded_ride_id, sequence_number ASC);
 `;
 
-export async function runMigrations(db: DbClient): Promise<void> {
-  if (db.driver === 'postgres') {
-    const migrationPath = path.resolve(__dirname, '../migrations/001_init_postgis.sql');
-    const sql = fs.readFileSync(migrationPath, 'utf8');
-    await db.exec(sql);
-    return;
-  }
-  await db.exec(SQLITE_SCHEMA);
+export function initializeSchema(db: DbClient) {
+  db.exec(SQLITE_SCHEMA);
 }

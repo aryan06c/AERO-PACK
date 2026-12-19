@@ -1,116 +1,105 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
-import { Pool } from 'pg';
-
-export type DbDriver = 'sqlite' | 'postgres';
+﻿import { AsyncLocalStorage } from 'node:async_hooks';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 export interface QueryResult<T = Record<string, unknown>> {
   rows: T[];
   rowCount: number;
 }
 
-export interface DbClient {
-  driver: DbDriver;
-  query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<QueryResult<T>>;
-  exec(sql: string): Promise<void>;
-  close(): Promise<void>;
+type JsonRow = Record<string, string | number | null>;
+
+export interface DatabaseSnapshot {
+  version: 1;
+  tables: Record<string, JsonRow[]>;
 }
 
-function convertPgParamsToSqlite(sql: string): string {
-  // Replace $1, $2, ... placeholders with ? for SQLite
-  return sql.replace(/\$(\d+)/g, '?');
+function quoteIdentifier(value: string) {
+  return '"' + value.replaceAll('"', '""') + '"';
 }
 
-function normalizeParamForSqlite(val: unknown): string | number | null | Uint8Array {
-  if (val === undefined || val === null) return null;
-  if (typeof val === 'boolean') return val ? 1 : 0;
-  if (val instanceof Date) return val.toISOString();
-  if (typeof val === 'object' && !(val instanceof Uint8Array)) return JSON.stringify(val);
-  return val as string | number | Uint8Array;
+function normalizeParam(value: unknown): SQLInputValue {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'boolean') return Number(value);
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'object' && !(value instanceof Uint8Array)) return JSON.stringify(value);
+  return value as SQLInputValue;
 }
 
-class SqliteDbClient implements DbClient {
-  public readonly driver: DbDriver = 'sqlite';
-  private db: DatabaseSync;
+export class DbClient {
+  private readonly db: DatabaseSync;
 
-  constructor(dbPath: string) {
-    const resolved = path.resolve(dbPath);
-    fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    this.db = new DatabaseSync(resolved);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA foreign_keys = ON;');
+  constructor(filename = ':memory:', readOnly = false) {
+    this.db = new DatabaseSync(filename, { readOnly });
   }
 
   async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<QueryResult<T>> {
-    const sqliteSql = convertPgParamsToSqlite(sql);
-    const bound = params.map(normalizeParamForSqlite);
-    const trimmed = sqliteSql.trim().toUpperCase();
-    const returnsRows =
-      trimmed.startsWith('SELECT') ||
-      trimmed.startsWith('WITH') ||
-      trimmed.includes('RETURNING');
-
-    const stmt = this.db.prepare(sqliteSql);
-    if (returnsRows) {
-      const rows = stmt.all(...bound) as T[];
+    const stmt = this.db.prepare(sql);
+    const bindings = Object.fromEntries(params.map((value, index) => ['$' + (index + 1), normalizeParam(value)]));
+    if (stmt.columns().length) {
+      const rows = stmt.all(bindings) as T[];
       return { rows, rowCount: rows.length };
     }
-    const info = stmt.run(...bound);
-    return { rows: [], rowCount: Number(info?.changes ?? 0) };
+    return { rows: [], rowCount: Number(stmt.run(bindings).changes) };
   }
 
-  async exec(sql: string): Promise<void> {
+  exec(sql: string) {
     this.db.exec(sql);
   }
 
-  async close(): Promise<void> {
+  close() {
     this.db.close();
   }
+
+  get changeCount(): number {
+    return this.db.prepare('SELECT total_changes() AS count').get()?.count as number;
+  }
+
+  private tableNames(): string[] {
+    return this.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY rowid")
+      .all().map(({ name }) => String(name));
+  }
+
+  snapshot(): DatabaseSnapshot {
+    const tables = Object.fromEntries(this.tableNames().map((name) => [
+      name,
+      this.db.prepare('SELECT * FROM ' + quoteIdentifier(name)).all().map((row) => ({ ...row })) as JsonRow[],
+    ]));
+    return { version: 1, tables };
+  }
+
+  restore(snapshot: DatabaseSnapshot) {
+    if (snapshot.version !== 1 || !snapshot.tables || typeof snapshot.tables !== 'object') {
+      throw new Error('Unsupported JSON database format');
+    }
+
+    this.db.exec('BEGIN; PRAGMA defer_foreign_keys = ON;');
+    try {
+      for (const table of this.tableNames()) {
+        const rows = snapshot.tables[table];
+        if (!rows?.length) continue;
+        const columns = Object.keys(rows[0]);
+        const stmt = this.db.prepare(
+          'INSERT INTO ' + quoteIdentifier(table) + ' (' + columns.map(quoteIdentifier).join(', ') +
+          ') VALUES (' + columns.map(() => '?').join(', ') + ')',
+        );
+        for (const row of rows) stmt.run(...columns.map((column) => row[column]));
+      }
+      this.db.exec('COMMIT;');
+    } catch (error) {
+      this.db.exec('ROLLBACK;');
+      throw error;
+    }
+  }
 }
 
-class PostgresDbClient implements DbClient {
-  public readonly driver: DbDriver = 'postgres';
-  private pool: Pool;
+const requestDatabase = new AsyncLocalStorage<DbClient>();
 
-  constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
-  }
-
-  async query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<QueryResult<T>> {
-    const res = await this.pool.query(sql, params);
-    return { rows: res.rows as T[], rowCount: res.rowCount ?? res.rows.length };
-  }
-
-  async exec(sql: string): Promise<void> {
-    await this.pool.query(sql);
-  }
-
-  async close(): Promise<void> {
-    await this.pool.end();
-  }
-}
-
-let singletonDb: DbClient | null = null;
-
-export function createDbClient(opts?: { driver?: DbDriver; sqlitePath?: string; databaseUrl?: string }): DbClient {
-  const driver = (opts?.driver ?? (process.env.DB_DRIVER as DbDriver) ?? 'sqlite') as DbDriver;
-  if (driver === 'postgres') {
-    const url = opts?.databaseUrl ?? process.env.DATABASE_URL ?? 'postgresql://aeropack:aeropack_secret@localhost:5432/aeropack';
-    return new PostgresDbClient(url);
-  }
-  const sqlitePath = opts?.sqlitePath ?? process.env.SQLITE_PATH ?? fileURLToPath(new URL('../data/aeropack.db', import.meta.url));
-  return new SqliteDbClient(sqlitePath);
+export function withDatabase<T>(db: DbClient, operation: () => T): T {
+  return requestDatabase.run(db, operation);
 }
 
 export function getDb(): DbClient {
-  if (!singletonDb) {
-    singletonDb = createDbClient();
-  }
-  return singletonDb;
-}
-
-export function setDbForTesting(client: DbClient): void {
-  singletonDb = client;
+  const db = requestDatabase.getStore();
+  if (!db) throw new Error('AeroPack database accessed outside an API request');
+  return db;
 }

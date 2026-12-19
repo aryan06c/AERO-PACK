@@ -1,6 +1,6 @@
-import type { Request, Response, NextFunction } from 'express';
+import type { MiddlewareHandler } from 'hono';
 import jwt from 'jsonwebtoken';
-import { getDb } from '../db/index.js';
+import { getDb } from '../db/index';
 
 export type UserRole = 'LEADER' | 'MEMBER' | 'ADMIN';
 
@@ -12,11 +12,15 @@ export interface AuthUser {
   role: UserRole;
 }
 
-export interface AuthenticatedRequest extends Request {
-  user?: AuthUser;
+export interface ApiEnv {
+  Variables: { user: AuthUser };
 }
 
-const JWT_SECRET = process.env.JWT_SECRET || 'aeropack-dev-secret-change-in-production';
+function jwtSecret() {
+  if (process.env.JWT_SECRET) return process.env.JWT_SECRET;
+  if (process.env.VERCEL === '1') throw new Error('JWT_SECRET is required on Vercel');
+  return 'aeropack-dev-secret-change-in-production';
+}
 
 export function signAuthToken(user: AuthUser): string {
   return jwt.sign(
@@ -27,13 +31,13 @@ export function signAuthToken(user: AuthUser): string {
       fullName: user.fullName,
       role: user.role,
     },
-    JWT_SECRET,
+    jwtSecret(),
     { expiresIn: (process.env.JWT_EXPIRES_IN || '7d') as jwt.SignOptions['expiresIn'] }
   );
 }
 
 export function verifyAuthToken(token: string): AuthUser {
-  const payload = jwt.verify(token, JWT_SECRET) as jwt.JwtPayload;
+  const payload = jwt.verify(token, jwtSecret()) as jwt.JwtPayload;
   return {
     id: String(payload.sub),
     email: payload.email ? String(payload.email) : null,
@@ -43,32 +47,28 @@ export function verifyAuthToken(token: string): AuthUser {
   };
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const header = req.headers.authorization;
+export const requireAuth: MiddlewareHandler<ApiEnv> = async (c, next) => {
+  const header = c.req.header('Authorization');
   if (!header || !header.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
+    return c.json({ error: 'Authentication required' }, 401);
   }
-  const token = header.slice(7).trim();
   try {
-    req.user = verifyAuthToken(token);
-    next();
+    c.set('user', verifyAuthToken(header.slice(7).trim()));
   } catch {
-    res.status(401).json({ error: 'Invalid or expired session token' });
+    return c.json({ error: 'Invalid or expired session token' }, 401);
   }
-}
+  await next();
+};
 
-export function requireRole(...allowed: UserRole[]) {
-  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
-    if (!req.user) {
-      res.status(401).json({ error: 'Authentication required' });
-      return;
+export function requireRole(...allowed: UserRole[]): MiddlewareHandler<ApiEnv> {
+  return async (c, next) => {
+    if (!c.var.user) {
+      return c.json({ error: 'Authentication required' }, 401);
     }
-    if (!allowed.includes(req.user.role)) {
-      res.status(403).json({ error: `Role ${req.user.role} is not authorized for this operation` });
-      return;
+    if (!allowed.includes(c.var.user.role)) {
+      return c.json({ error: `Role ${c.var.user.role} is not authorized for this operation` }, 403);
     }
-    next();
+    await next();
   };
 }
 

@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Hono } from 'hono';
+import type { ApiEnv } from '../middleware/auth';
 import { z } from 'zod';
-import { getDb } from '../db/index.js';
-import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.js';
+import { getDb } from '../db/index';
+import { requireAuth } from '../middleware/auth';
 
-export const recordingsRouter = Router();
+export const recordingsRouter = new Hono<ApiEnv>({ strict: false });
 
 const pointSchema = z.object({
   id: z.string().min(4).max(120).optional(),
@@ -34,11 +35,10 @@ const upsertRecordingSchema = z.object({
   points: z.array(pointSchema).max(20000).default([]),
 });
 
-recordingsRouter.post('/', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const parsed = upsertRecordingSchema.safeParse(req.body);
+recordingsRouter.post('/', requireAuth, async (c) => {
+  const parsed = upsertRecordingSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid recording payload', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid recording payload', details: parsed.error.flatten() }, 400);
   }
 
   const d = parsed.data;
@@ -65,7 +65,7 @@ recordingsRouter.post('/', requireAuth, async (req: AuthenticatedRequest, res) =
       updated_at = EXCLUDED.updated_at`,
     [
       d.id,
-      req.user!.id,
+      c.var.user.id,
       d.groupRideId ?? null,
       d.title,
       d.startTime,
@@ -103,11 +103,11 @@ recordingsRouter.post('/', requireAuth, async (req: AuthenticatedRequest, res) =
     );
   }
 
-  const saved = await db.query('SELECT * FROM recorded_rides WHERE id = $1 AND user_id = $2', [d.id, req.user!.id]);
-  res.status(201).json({ recording: saved.rows[0], syncedPoints: d.points.length });
+  const saved = await db.query('SELECT * FROM recorded_rides WHERE id = $1 AND user_id = $2', [d.id, c.var.user.id]);
+  return c.json({ recording: saved.rows[0], syncedPoints: d.points.length }, 201);
 });
 
-recordingsRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res) => {
+recordingsRouter.get('/', requireAuth, async (c) => {
   const db = getDb();
   const ridesRes = await db.query(
     `SELECT rr.*,
@@ -116,33 +116,31 @@ recordingsRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res) =>
      WHERE rr.user_id = $1
      ORDER BY rr.start_time DESC
      LIMIT 100`,
-    [req.user!.id]
+    [c.var.user.id]
   );
-  res.json({ recordings: ridesRes.rows });
+  return c.json({ recordings: ridesRes.rows });
 });
 
-recordingsRouter.get('/:recordingId', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const recordingId = String(req.params.recordingId);
+recordingsRouter.get('/:recordingId', requireAuth, async (c) => {
+  const recordingId = String(c.req.param('recordingId'));
   const db = getDb();
-  const rideRes = await db.query('SELECT * FROM recorded_rides WHERE id = $1 AND user_id = $2', [recordingId, req.user!.id]);
+  const rideRes = await db.query('SELECT * FROM recorded_rides WHERE id = $1 AND user_id = $2', [recordingId, c.var.user.id]);
   if (rideRes.rowCount === 0) {
-    res.status(404).json({ error: 'Recorded ride not found' });
-    return;
+    return c.json({ error: 'Recorded ride not found' }, 404);
   }
   const pointsRes = await db.query(
     'SELECT * FROM recorded_route_points WHERE recorded_ride_id = $1 ORDER BY sequence_number ASC',
     [recordingId]
   );
-  res.json({ recording: rideRes.rows[0], points: pointsRes.rows });
+  return c.json({ recording: rideRes.rows[0], points: pointsRes.rows });
 });
 
-recordingsRouter.delete('/:recordingId', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const recordingId = String(req.params.recordingId);
+recordingsRouter.delete('/:recordingId', requireAuth, async (c) => {
+  const recordingId = String(c.req.param('recordingId'));
   const db = getDb();
-  const result = await db.query('DELETE FROM recorded_rides WHERE id = $1 AND user_id = $2', [recordingId, req.user!.id]);
+  const result = await db.query('DELETE FROM recorded_rides WHERE id = $1 AND user_id = $2', [recordingId, c.var.user.id]);
   if (result.rowCount === 0) {
-    res.status(404).json({ error: 'Recorded ride not found' });
-    return;
+    return c.json({ error: 'Recorded ride not found' }, 404);
   }
-  res.json({ deleted: true });
+  return c.json({ deleted: true });
 });

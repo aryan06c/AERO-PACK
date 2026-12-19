@@ -1,18 +1,18 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Hono } from 'hono';
+import type { ApiEnv } from '../middleware/auth';
 import { z } from 'zod';
-import { getDb } from '../db/index.js';
-import { assertRideMembership, requireAuth, requireRole, writeAuditLog, type AuthenticatedRequest } from '../middleware/auth.js';
-import { publishToRideTopic } from '../realtime/hub.js';
-import { computePelotonSummary } from '../services/peloton.js';
+import { getDb } from '../db/index';
+import { assertRideMembership, requireAuth, requireRole, writeAuditLog } from '../middleware/auth';
+import { computePelotonSummary } from '../services/peloton';
 
-export const ridesRouter = Router();
+export const ridesRouter = new Hono<ApiEnv>({ strict: false });
 
 function generateRideCode(): string {
   return `AP-${Math.floor(1000 + Math.random() * 9000)}`;
 }
 
-ridesRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res) => {
+ridesRouter.get('/', requireAuth, async (c) => {
   const db = getDb();
   const rows = await db.query(
     `SELECT r.*, u.full_name as leader_name,
@@ -22,9 +22,9 @@ ridesRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res) => {
      JOIN users u ON u.id = r.leader_id
      WHERE r.status != 'ARCHIVED'
      ORDER BY r.created_at DESC`,
-    [req.user!.id]
+    [c.var.user.id]
   );
-  res.json({ rides: rows.rows });
+  return c.json({ rides: rows.rows });
 });
 
 const createRideSchema = z.object({
@@ -42,11 +42,10 @@ const createRideSchema = z.object({
   rideCode: z.string().regex(/^AP-\d{4}$/).optional(),
 });
 
-ridesRouter.post('/', requireAuth, requireRole('LEADER', 'ADMIN'), async (req: AuthenticatedRequest, res) => {
-  const parsed = createRideSchema.safeParse(req.body);
+ridesRouter.post('/', requireAuth, requireRole('LEADER', 'ADMIN'), async (c) => {
+  const parsed = createRideSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid ride payload', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid ride payload', details: parsed.error.flatten() }, 400);
   }
   const d = parsed.data;
   const db = getDb();
@@ -75,7 +74,7 @@ ridesRouter.post('/', requireAuth, requireRole('LEADER', 'ADMIN'), async (req: A
       d.destLng ?? 72.8347,
       d.distanceKm,
       d.expectedDurationMin,
-      req.user!.id,
+      c.var.user.id,
       d.maxParticipants,
       now,
       now,
@@ -86,20 +85,19 @@ ridesRouter.post('/', requireAuth, requireRole('LEADER', 'ADMIN'), async (req: A
   await db.query(
     `INSERT INTO ride_members (id, ride_id, user_id, role_in_ride, joined_at, readiness_gps, readiness_background_location, readiness_offline_route, readiness_bluetooth, readiness_voice, readiness_emergency_contact, peloton_status, location_sharing_enabled)
      VALUES ($1, $2, $3, 'LEADER', $4, 1, 1, 0, 0, 1, 1, 'READY', 1)`,
-    [crypto.randomUUID(), rideId, req.user!.id, now]
+    [crypto.randomUUID(), rideId, c.var.user.id, now]
   );
 
-  await writeAuditLog({ actorUserId: req.user!.id, rideId, action: 'RIDE_CREATED', targetType: 'RIDE', targetId: rideId, metadata: { rideCode } });
+  await writeAuditLog({ actorUserId: c.var.user.id, rideId, action: 'RIDE_CREATED', targetType: 'RIDE', targetId: rideId, metadata: { rideCode } });
 
   const rideRes = await db.query('SELECT * FROM rides WHERE id = $1', [rideId]);
-  res.status(201).json({ ride: rideRes.rows[0] });
+  return c.json({ ride: rideRes.rows[0] }, 201);
 });
 
-ridesRouter.post('/join', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const code = String(req.body?.rideCode || '').trim().toUpperCase();
+ridesRouter.post('/join', requireAuth, async (c) => {
+  const code = String((await c.req.json<{ rideCode?: unknown }>())?.rideCode || '').trim().toUpperCase();
   if (!code) {
-    res.status(400).json({ error: 'Invitation rideCode is required (e.g. AP-7021)' });
-    return;
+    return c.json({ error: 'Invitation rideCode is required (e.g. AP-7021)' }, 400);
   }
   const db = getDb();
   const rideRes = await db.query<{ id: string; status: string; max_participants: number; leader_id: string }>(
@@ -107,18 +105,16 @@ ridesRouter.post('/join', requireAuth, async (req: AuthenticatedRequest, res) =>
     [code]
   );
   if (rideRes.rowCount === 0) {
-    res.status(404).json({ error: `No ride found with invitation code ${code}` });
-    return;
+    return c.json({ error: `No ride found with invitation code ${code}` }, 404);
   }
   const ride = rideRes.rows[0];
   if (ride.status === 'ENDED' || ride.status === 'ARCHIVED') {
-    res.status(400).json({ error: 'Cannot join an ended or archived ride' });
-    return;
+    return c.json({ error: 'Cannot join an ended or archived ride' }, 400);
   }
 
   const existing = await db.query(
     'SELECT id FROM ride_members WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL',
-    [ride.id, req.user!.id]
+    [ride.id, c.var.user.id]
   );
   if (existing.rowCount === 0) {
     const countRes = await db.query<{ cnt: number | string }>(
@@ -126,13 +122,12 @@ ridesRouter.post('/join', requireAuth, async (req: AuthenticatedRequest, res) =>
       [ride.id]
     );
     if (Number(countRes.rows[0]?.cnt ?? 0) >= ride.max_participants) {
-      res.status(409).json({ error: 'Ride has reached maximum participant capacity' });
-      return;
+      return c.json({ error: 'Ride has reached maximum participant capacity' }, 409);
     }
 
     const userRes = await db.query<{ emergency_contact_phone: string | null }>(
       'SELECT emergency_contact_phone FROM users WHERE id = $1',
-      [req.user!.id]
+      [c.var.user.id]
     );
     const hasEmg = Boolean(userRes.rows[0]?.emergency_contact_phone);
 
@@ -143,21 +138,21 @@ ridesRouter.post('/join', requireAuth, async (req: AuthenticatedRequest, res) =>
       [
         crypto.randomUUID(),
         ride.id,
-        req.user!.id,
-        ride.leader_id === req.user!.id ? 'LEADER' : 'MEMBER',
+        c.var.user.id,
+        ride.leader_id === c.var.user.id ? 'LEADER' : 'MEMBER',
         new Date().toISOString(),
         hasEmg ? 1 : 0,
       ]
     );
-    await writeAuditLog({ actorUserId: req.user!.id, rideId: ride.id, action: 'RIDE_JOINED', targetType: 'RIDE', targetId: ride.id });
+    await writeAuditLog({ actorUserId: c.var.user.id, rideId: ride.id, action: 'RIDE_JOINED', targetType: 'RIDE', targetId: ride.id });
   }
 
   const fullRide = await db.query('SELECT * FROM rides WHERE id = $1', [ride.id]);
-  res.json({ joined: true, ride: fullRide.rows[0] });
+  return c.json({ joined: true, ride: fullRide.rows[0] });
 });
 
-ridesRouter.get('/:rideId', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const { rideId } = req.params;
+ridesRouter.get('/:rideId', requireAuth, async (c) => {
+  const { rideId } = c.req.param();
   const db = getDb();
   const rideRes = await db.query(
     `SELECT r.*, u.full_name as leader_name, u.phone as leader_phone,
@@ -168,13 +163,12 @@ ridesRouter.get('/:rideId', requireAuth, async (req: AuthenticatedRequest, res) 
     [rideId]
   );
   if (rideRes.rowCount === 0) {
-    res.status(404).json({ error: 'Ride not found' });
-    return;
+    return c.json({ error: 'Ride not found' }, 404);
   }
 
   const membership = await db.query(
     'SELECT * FROM ride_members WHERE ride_id = $1 AND user_id = $2 AND left_at IS NULL',
-    [rideId, req.user!.id]
+    [rideId, c.var.user.id]
   );
 
   const routeRes = await db.query(
@@ -187,19 +181,18 @@ ridesRouter.get('/:rideId', requireAuth, async (req: AuthenticatedRequest, res) 
     [rideId]
   );
 
-  res.json({
+  return c.json({
     ride: rideRes.rows[0],
     myMembership: membership.rows[0] ?? null,
     activeRoute: routeRes.rows[0] ?? null,
   });
 });
 
-ridesRouter.get('/:rideId/participants', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isMember && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only ride participants can view member details' });
-    return;
+ridesRouter.get('/:rideId/participants', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isMember && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only ride participants can view member details' }, 403);
   }
   const db = getDb();
   const rows = await db.query(
@@ -210,7 +203,7 @@ ridesRouter.get('/:rideId/participants', requireAuth, async (req: AuthenticatedR
      ORDER BY CASE rm.role_in_ride WHEN 'LEADER' THEN 0 WHEN 'SWEEP' THEN 1 WHEN 'MEDIC' THEN 2 ELSE 3 END, u.full_name ASC`,
     [rideId]
   );
-  res.json({ participants: rows.rows });
+  return c.json({ participants: rows.rows });
 });
 
 const readinessSchema = z.object({
@@ -222,12 +215,11 @@ const readinessSchema = z.object({
   emergencyContact: z.boolean().optional(),
 });
 
-ridesRouter.patch('/:rideId/readiness', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const parsed = readinessSchema.safeParse(req.body);
+ridesRouter.patch('/:rideId/readiness', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const parsed = readinessSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid readiness payload' });
-    return;
+    return c.json({ error: 'Invalid readiness payload' }, 400);
   }
   const d = parsed.data;
   const db = getDb();
@@ -248,25 +240,23 @@ ridesRouter.patch('/:rideId/readiness', requireAuth, async (req: AuthenticatedRe
       d.voice === undefined ? null : d.voice ? 1 : 0,
       d.emergencyContact === undefined ? null : d.emergencyContact ? 1 : 0,
       rideId,
-      req.user!.id,
+      c.var.user.id,
     ]
   );
-  const updated = await db.query('SELECT * FROM ride_members WHERE ride_id = $1 AND user_id = $2', [rideId, req.user!.id]);
-  res.json({ membership: updated.rows[0] ?? null });
+  const updated = await db.query('SELECT * FROM ride_members WHERE ride_id = $1 AND user_id = $2', [rideId, c.var.user.id]);
+  return c.json({ membership: updated.rows[0] ?? null });
 });
 
-ridesRouter.patch('/:rideId/status', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const status = String(req.body?.status || '').toUpperCase();
+ridesRouter.patch('/:rideId/status', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const status = String((await c.req.json<{ status?: unknown }>())?.status || '').toUpperCase();
   if (!['LOBBY', 'ACTIVE', 'PAUSED', 'ENDED'].includes(status)) {
-    res.status(400).json({ error: 'Invalid ride status' });
-    return;
+    return c.json({ error: 'Invalid ride status' }, 400);
   }
 
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isRideLeader && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only the Ride Leader can change ride status' });
-    return;
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isRideLeader && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only the Ride Leader can change ride status' }, 403);
   }
 
   const db = getDb();
@@ -287,11 +277,10 @@ ridesRouter.patch('/:rideId/status', requireAuth, async (req: AuthenticatedReque
     await db.query(`UPDATE rides SET status = $1, updated_at = $2 WHERE id = $3`, [status, now, rideId]);
   }
 
-  await writeAuditLog({ actorUserId: req.user!.id, rideId, action: `RIDE_STATUS_${status}`, targetType: 'RIDE', targetId: rideId });
-  publishToRideTopic(rideId, 'peloton', 'RIDE_STATUS_CHANGED', { rideId, status, changedAt: now });
+  await writeAuditLog({ actorUserId: c.var.user.id, rideId, action: `RIDE_STATUS_${status}`, targetType: 'RIDE', targetId: rideId });
 
   const updated = await db.query('SELECT * FROM rides WHERE id = $1', [rideId]);
-  res.json({ ride: updated.rows[0] });
+  return c.json({ ride: updated.rows[0] });
 });
 
 const editRideSchema = z.object({
@@ -303,17 +292,15 @@ const editRideSchema = z.object({
   expectedDurationMin: z.number().int().min(10).max(10000).optional(),
 });
 
-ridesRouter.patch('/:rideId', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isRideLeader && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only the Ride Leader can edit ride information' });
-    return;
+ridesRouter.patch('/:rideId', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isRideLeader && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only the Ride Leader can edit ride information' }, 403);
   }
-  const parsed = editRideSchema.safeParse(req.body);
+  const parsed = editRideSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid ride update payload', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid ride update payload', details: parsed.error.flatten() }, 400);
   }
   const d = parsed.data;
   const db = getDb();
@@ -340,16 +327,15 @@ ridesRouter.patch('/:rideId', requireAuth, async (req: AuthenticatedRequest, res
     ]
   );
   const updated = await db.query('SELECT * FROM rides WHERE id = $1', [rideId]);
-  res.json({ ride: updated.rows[0] });
+  return c.json({ ride: updated.rows[0] });
 });
 
-ridesRouter.get('/:rideId/peloton', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isMember && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only authorized ride members can view peloton positions' });
-    return;
+ridesRouter.get('/:rideId/peloton', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isMember && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only authorized ride members can view peloton positions' }, 403);
   }
   const summary = await computePelotonSummary(rideId);
-  res.json(summary);
+  return c.json(summary);
 });

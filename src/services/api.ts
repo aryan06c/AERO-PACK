@@ -1,9 +1,3 @@
-export function getWebSocketUrl(): string {
-  const url = new URL('/ws', window.location.href);
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  return url.href;
-}
-
 export type UserRole = 'LEADER' | 'MEMBER' | 'ADMIN';
 export type LocationFreshness = 'LIVE' | 'LAST_SEEN' | 'OFFLINE' | 'LOCATION_UNAVAILABLE';
 export type PelotonStatus = 'READY' | 'ACTIVE' | 'ON_ROUTE' | 'FALLING_BEHIND' | 'STOPPED' | 'OFFLINE' | 'SOS';
@@ -254,7 +248,9 @@ async function request<T>(path: string, opts: RequestInit = {}, token?: string |
   try {
     data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
   } catch {
-    data = { error: text || 'Invalid server response' };
+    throw new ApiError(res.status, res.status === 404
+      ? 'AeroPack API route was not found.'
+      : 'AeroPack API returned an invalid response.');
   }
   if (!res.ok) {
     throw new ApiError(res.status, String(data.error || `Request failed (${res.status})`));
@@ -263,7 +259,7 @@ async function request<T>(path: string, opts: RequestInit = {}, token?: string |
 }
 
 export const aeroApi = {
-  health: () => request<{ status: string; dbDriver: string }>('/health'),
+  health: () => request<{ status: string; dbDriver: string }>('/api/health'),
 
   login: (identifier: string, password: string) =>
     request<{ token: string; user: AuthUser }>('/api/auth/login', {

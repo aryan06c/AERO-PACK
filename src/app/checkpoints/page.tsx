@@ -21,8 +21,7 @@ export default function CheckpointsScreen() {
     peloton,
     leaderboard,
     localPosition,
-    wsConnected,
-    isOfflineFallback,
+    rideDataConnected,
     refreshRideData,
   } = useAeroPack();
 
@@ -136,7 +135,7 @@ export default function CheckpointsScreen() {
         <AppHeader
           title="CHECKPOINTS"
           subtitle={activeRide ? `#${activeRide.ride_code} · ${leaderboard?.checkpoints.length ?? 0} Stops` : 'No Ride'}
-          connected={!isOfflineFallback && wsConnected}
+          connected={rideDataConnected}
           rightAction={
             <Pressable onPress={openLeaderboard} style={styles.lbChip} accessibilityRole="button" accessibilityLabel="Open checkpoint leaderboard">
               <Trophy size={14} color="#080A0B" />

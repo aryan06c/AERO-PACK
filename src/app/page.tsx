@@ -39,8 +39,7 @@ export default function ActiveRideMapScreen() {
     peloton,
     routePackage,
     markers,
-    wsConnected,
-    isOfflineFallback,
+    rideDataConnected,
     pendingSyncCount,
     settings,
     localPosition,
@@ -135,7 +134,7 @@ export default function ActiveRideMapScreen() {
               ? `${activeRide.start_location_name.split(' ')[0].toUpperCase()} → ${activeRide.destination_name.split(' ')[0].toUpperCase()} · #${activeRide.ride_code}`
               : 'NO ACTIVE RIDE'
           }
-          connected={!isOfflineFallback && wsConnected}
+          connected={rideDataConnected}
           roleLabel={isLeader ? 'LEADER' : 'RIDER'}
           rightAction={
             <View style={styles.headerIcons}>

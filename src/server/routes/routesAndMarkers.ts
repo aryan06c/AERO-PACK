@@ -1,18 +1,18 @@
 import crypto from 'node:crypto';
-import { Router } from 'express';
+import { Hono } from 'hono';
+import type { ApiEnv } from '../middleware/auth';
 import { z } from 'zod';
-import { getDb } from '../db/index.js';
-import { assertRideMembership, requireAuth, writeAuditLog, type AuthenticatedRequest } from '../middleware/auth.js';
-import { publishToRideTopic } from '../realtime/hub.js';
+import { getDb } from '../db/index';
+import { assertRideMembership, requireAuth, writeAuditLog } from '../middleware/auth';
 import {
   computeElevationGainM,
   computePolylineDistanceKm,
   generateTurnInstructions,
   parseGpxString,
   type LatLng,
-} from '../utils/geo.js';
+} from '../utils/geo';
 
-export const routesAndMarkersRouter = Router();
+export const routesAndMarkersRouter = new Hono<ApiEnv>({ strict: false });
 
 const routeUploadSchema = z.object({
   name: z.string().min(2).max(120).optional(),
@@ -29,18 +29,16 @@ const routeUploadSchema = z.object({
   publishImmediately: z.boolean().default(true),
 });
 
-routesAndMarkersRouter.post('/:rideId/route', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isRideLeader && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only the Ride Leader can upload or edit routes' });
-    return;
+routesAndMarkersRouter.post('/:rideId/route', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isRideLeader && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only the Ride Leader can upload or edit routes' }, 403);
   }
 
-  const parsed = routeUploadSchema.safeParse(req.body);
+  const parsed = routeUploadSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid route payload', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid route payload', details: parsed.error.flatten() }, 400);
   }
 
   let routeName = parsed.data.name || 'AeroPack Route';
@@ -50,8 +48,7 @@ routesAndMarkersRouter.post('/:rideId/route', requireAuth, async (req: Authentic
   if (parsed.data.gpxXml) {
     const gpx = parseGpxString(parsed.data.gpxXml);
     if (gpx.points.length < 2) {
-      res.status(400).json({ error: 'GPX file must contain at least 2 valid track/route points' });
-      return;
+      return c.json({ error: 'GPX file must contain at least 2 valid track/route points' }, 400);
     }
     points = gpx.points;
     if (!parsed.data.name) routeName = gpx.name;
@@ -59,8 +56,7 @@ routesAndMarkersRouter.post('/:rideId/route', requireAuth, async (req: Authentic
   }
 
   if (points.length < 2) {
-    res.status(400).json({ error: 'Route must include at least 2 coordinates or a valid GPX XML string' });
-    return;
+    return c.json({ error: 'Route must include at least 2 coordinates or a valid GPX XML string' }, 400);
   }
 
   const db = getDb();
@@ -97,7 +93,7 @@ routesAndMarkersRouter.post('/:rideId/route', requireAuth, async (req: Authentic
     await db.query(
       `INSERT INTO routes (id, ride_id, name, source_format, current_version, published_version, total_distance_km, elevation_gain_m, created_by, created_at, updated_at)
        VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10)`,
-      [routeId, rideId, routeName, sourceFormat, parsed.data.publishImmediately ? 1 : null, totalDistKm, elevGainM, req.user!.id, now, now]
+      [routeId, rideId, routeName, sourceFormat, parsed.data.publishImmediately ? 1 : null, totalDistKm, elevGainM, c.var.user.id, now, now]
     );
   }
 
@@ -127,13 +123,9 @@ routesAndMarkersRouter.post('/:rideId/route', requireAuth, async (req: Authentic
     rideId,
   ]);
 
-  await writeAuditLog({ actorUserId: req.user!.id, rideId, action: 'ROUTE_UPDATED', targetType: 'ROUTE', targetId: routeId, metadata: { version: nextVersion } });
+  await writeAuditLog({ actorUserId: c.var.user.id, rideId, action: 'ROUTE_UPDATED', targetType: 'ROUTE', targetId: routeId, metadata: { version: nextVersion } });
 
-  if (parsed.data.publishImmediately) {
-    publishToRideTopic(rideId, 'alerts', 'ROUTE_PUBLISHED', { routeId, version: nextVersion, checksum, name: routeName });
-  }
-
-  res.status(201).json({
+  return c.json({
     routeId,
     versionNumber: nextVersion,
     checksum,
@@ -141,22 +133,20 @@ routesAndMarkersRouter.post('/:rideId/route', requireAuth, async (req: Authentic
     elevationGainM: elevGainM,
     turnCount: turns.length,
     published: parsed.data.publishImmediately,
-  });
+  }, 201);
 });
 
-routesAndMarkersRouter.get('/:rideId/route/package', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isMember && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Join the ride to download the offline route package' });
-    return;
+routesAndMarkersRouter.get('/:rideId/route/package', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isMember && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Join the ride to download the offline route package' }, 403);
   }
 
   const db = getDb();
   const rideRes = await db.query('SELECT * FROM rides WHERE id = $1', [rideId]);
   if (rideRes.rowCount === 0) {
-    res.status(404).json({ error: 'Ride not found' });
-    return;
+    return c.json({ error: 'Ride not found' }, 404);
   }
 
   const routeRes = await db.query<{
@@ -202,7 +192,7 @@ routesAndMarkersRouter.get('/:rideId/route/package', requireAuth, async (req: Au
     turns = typeof rt.turn_instructions === 'string' ? JSON.parse(rt.turn_instructions) : rt.turn_instructions;
   }
 
-  res.json({
+  return c.json({
     downloadedAt: new Date().toISOString(),
     ride: rideRes.rows[0],
     route: rt
@@ -224,14 +214,14 @@ routesAndMarkersRouter.get('/:rideId/route/package', requireAuth, async (req: Au
   });
 });
 
-routesAndMarkersRouter.get('/:rideId/checkpoints', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
+routesAndMarkersRouter.get('/:rideId/checkpoints', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
   const db = getDb();
   const rows = await db.query(
     'SELECT * FROM checkpoints WHERE ride_id = $1 ORDER BY sequence_order ASC',
     [rideId]
   );
-  res.json({ checkpoints: rows.rows });
+  return c.json({ checkpoints: rows.rows });
 });
 
 const checkpointSchema = z.object({
@@ -246,17 +236,15 @@ const checkpointSchema = z.object({
   notes: z.string().max(300).optional(),
 });
 
-routesAndMarkersRouter.post('/:rideId/checkpoints', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isRideLeader && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only the Ride Leader can create checkpoints' });
-    return;
+routesAndMarkersRouter.post('/:rideId/checkpoints', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isRideLeader && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only the Ride Leader can create checkpoints' }, 403);
   }
-  const parsed = checkpointSchema.safeParse(req.body);
+  const parsed = checkpointSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid checkpoint payload', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid checkpoint payload', details: parsed.error.flatten() }, 400);
   }
   const d = parsed.data;
   const db = getDb();
@@ -272,8 +260,7 @@ routesAndMarkersRouter.post('/:rideId/checkpoints', requireAuth, async (req: Aut
   );
 
   const created = await db.query('SELECT * FROM checkpoints WHERE id = $1', [id]);
-  publishToRideTopic(rideId, 'checkpoints', 'CHECKPOINT_ADDED', created.rows[0]);
-  res.status(201).json({ checkpoint: created.rows[0] });
+  return c.json({ checkpoint: created.rows[0] }, 201);
 });
 
 const checkpointUpdateSchema = z.object({
@@ -283,18 +270,16 @@ const checkpointUpdateSchema = z.object({
   notes: z.string().max(300).nullable().optional(),
 });
 
-routesAndMarkersRouter.patch('/:rideId/checkpoints/:checkpointId', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const checkpointId = String(req.params.checkpointId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isRideLeader && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only the Ride Leader can edit checkpoints' });
-    return;
+routesAndMarkersRouter.patch('/:rideId/checkpoints/:checkpointId', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const checkpointId = String(c.req.param('checkpointId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isRideLeader && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only the Ride Leader can edit checkpoints' }, 403);
   }
-  const parsed = checkpointUpdateSchema.safeParse(req.body);
+  const parsed = checkpointUpdateSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid checkpoint update payload' });
-    return;
+    return c.json({ error: 'Invalid checkpoint update payload' }, 400);
   }
   const d = parsed.data;
   const db = getDb();
@@ -308,26 +293,23 @@ routesAndMarkersRouter.patch('/:rideId/checkpoints/:checkpointId', requireAuth, 
     [d.name ?? null, d.checkpointType ?? null, d.distanceFromStartKm ?? null, d.notes ?? null, checkpointId, rideId]
   );
   const updated = await db.query('SELECT * FROM checkpoints WHERE id = $1', [checkpointId]);
-  publishToRideTopic(rideId, 'checkpoints', 'CHECKPOINT_UPDATED', updated.rows[0]);
-  res.json({ checkpoint: updated.rows[0] });
+  return c.json({ checkpoint: updated.rows[0] });
 });
 
-routesAndMarkersRouter.delete('/:rideId/checkpoints/:checkpointId', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const checkpointId = String(req.params.checkpointId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isRideLeader && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only the Ride Leader can remove checkpoints' });
-    return;
+routesAndMarkersRouter.delete('/:rideId/checkpoints/:checkpointId', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const checkpointId = String(c.req.param('checkpointId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isRideLeader && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only the Ride Leader can remove checkpoints' }, 403);
   }
   const db = getDb();
   await db.query('DELETE FROM checkpoints WHERE id = $1 AND ride_id = $2', [checkpointId, rideId]);
-  publishToRideTopic(rideId, 'checkpoints', 'CHECKPOINT_REMOVED', { checkpointId });
-  res.json({ removed: true });
+  return c.json({ removed: true });
 });
 
-routesAndMarkersRouter.get('/:rideId/markers', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
+routesAndMarkersRouter.get('/:rideId/markers', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
   const db = getDb();
   const rows = await db.query(
     `SELECT rm.*, u.full_name as created_by_name
@@ -337,7 +319,7 @@ routesAndMarkersRouter.get('/:rideId/markers', requireAuth, async (req: Authenti
      ORDER BY rm.created_at DESC`,
     [rideId]
   );
-  res.json({ markers: rows.rows });
+  return c.json({ markers: rows.rows });
 });
 
 const markerSchema = z.object({
@@ -360,18 +342,16 @@ const markerSchema = z.object({
   distanceFromStartKm: z.number().min(0).max(2000).optional(),
 });
 
-routesAndMarkersRouter.post('/:rideId/markers', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isMember && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only ride members can report or place markers' });
-    return;
+routesAndMarkersRouter.post('/:rideId/markers', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isMember && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only ride members can report or place markers' }, 403);
   }
 
-  const parsed = markerSchema.safeParse(req.body);
+  const parsed = markerSchema.safeParse((await c.req.json()));
   if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid marker payload', details: parsed.error.flatten() });
-    return;
+    return c.json({ error: 'Invalid marker payload', details: parsed.error.flatten() }, 400);
   }
   const d = parsed.data;
   const db = getDb();
@@ -381,27 +361,24 @@ routesAndMarkersRouter.post('/:rideId/markers', requireAuth, async (req: Authent
   await db.query(
     `INSERT INTO route_markers (id, ride_id, created_by, category, severity, title, description, lat, lng, distance_from_start_km, is_active, created_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, $11)`,
-    [id, rideId, req.user!.id, d.category, d.severity, d.title, d.description ?? null, d.lat, d.lng, d.distanceFromStartKm ?? null, now]
+    [id, rideId, c.var.user.id, d.category, d.severity, d.title, d.description ?? null, d.lat, d.lng, d.distanceFromStartKm ?? null, now]
   );
 
   const created = await db.query(
     `SELECT rm.*, u.full_name as created_by_name FROM route_markers rm JOIN users u ON u.id = rm.created_by WHERE rm.id = $1`,
     [id]
   );
-  publishToRideTopic(rideId, 'alerts', 'MARKER_ADDED', created.rows[0]);
-  res.status(201).json({ marker: created.rows[0] });
+  return c.json({ marker: created.rows[0] }, 201);
 });
 
-routesAndMarkersRouter.delete('/:rideId/markers/:markerId', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const rideId = String(req.params.rideId);
-  const markerId = String(req.params.markerId);
-  const check = await assertRideMembership(rideId, req.user!.id);
-  if (!check.isRideLeader && req.user!.role !== 'ADMIN') {
-    res.status(403).json({ error: 'Only the Ride Leader can remove route markers' });
-    return;
+routesAndMarkersRouter.delete('/:rideId/markers/:markerId', requireAuth, async (c) => {
+  const rideId = String(c.req.param('rideId'));
+  const markerId = String(c.req.param('markerId'));
+  const check = await assertRideMembership(rideId, c.var.user.id);
+  if (!check.isRideLeader && c.var.user.role !== 'ADMIN') {
+    return c.json({ error: 'Only the Ride Leader can remove route markers' }, 403);
   }
   const db = getDb();
   await db.query('UPDATE route_markers SET is_active = 0 WHERE id = $1 AND ride_id = $2', [markerId, rideId]);
-  publishToRideTopic(rideId, 'alerts', 'MARKER_REMOVED', { markerId });
-  res.json({ removed: true });
+  return c.json({ removed: true });
 });

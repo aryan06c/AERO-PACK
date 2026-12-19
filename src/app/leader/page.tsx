@@ -13,7 +13,7 @@ type LeaderTab = 'CONTROLS' | 'RIDE_ROUTE' | 'RIDERS_SOS' | 'COMMS';
 
 export default function LeaderControlPanelScreen() {
   const router = useAeroRouter();
-  const { token, user, activeRide, peloton, sosIncidents, wsConnected, isOfflineFallback, selectRide, refreshRideData } =
+  const { token, user, activeRide, peloton, sosIncidents, rideDataConnected, selectRide, refreshRideData } =
     useAeroPack();
 
   const [tab, setTab] = useState<LeaderTab>('CONTROLS');
@@ -66,7 +66,7 @@ export default function LeaderControlPanelScreen() {
         <AppHeader
           title="LEADER CONTROL"
           subtitle={activeRide ? `#${activeRide.ride_code} · ${activeRide.status}` : 'Command'}
-          connected={!isOfflineFallback && wsConnected}
+          connected={rideDataConnected}
           onBack={() => router.back()}
         />
 

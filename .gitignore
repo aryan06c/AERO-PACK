@@ -4,5 +4,6 @@ node_modules/
 .next/
 next-env.d.ts
 *.tsbuildinfo
-src/server/data/*-shm
-src/server/data/*-wal
+src/server/data/*.db*
+src/server/data/*.json
+src/server/data/*.tmp

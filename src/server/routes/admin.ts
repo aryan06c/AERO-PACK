@@ -1,13 +1,13 @@
-import { Router } from 'express';
-import { getDb } from '../db/index.js';
-import { requireAuth, requireRole, writeAuditLog, type AuthenticatedRequest } from '../middleware/auth.js';
-import { getRealtimeStats } from '../realtime/hub.js';
+import { Hono } from 'hono';
+import type { ApiEnv } from '../middleware/auth';
+import { getDb } from '../db/index';
+import { requireAuth, requireRole, writeAuditLog } from '../middleware/auth';
 
-export const adminRouter = Router();
+export const adminRouter = new Hono<ApiEnv>({ strict: false });
 
 adminRouter.use(requireAuth, requireRole('ADMIN'));
 
-adminRouter.get('/overview', async (_req, res) => {
+adminRouter.get('/overview', async (c) => {
   const db = getDb();
   const usersRes = await db.query<{ cnt: number | string }>('SELECT COUNT(*) as cnt FROM users');
   const ridesRes = await db.query<{ cnt: number | string }>(`SELECT COUNT(*) as cnt FROM rides WHERE status = 'ACTIVE'`);
@@ -31,15 +31,14 @@ adminRouter.get('/overview', async (_req, res) => {
      FROM sos_requests sr JOIN users u ON u.id = sr.rider_id ORDER BY sr.server_received_at DESC LIMIT 25`
   );
 
-  res.json({
+  return c.json({
     stats: {
       registeredUsers: Number(usersRes.rows[0]?.cnt ?? 0),
       activeRides: Number(ridesRes.rows[0]?.cnt ?? 0),
       totalRides: Number(totalRidesRes.rows[0]?.cnt ?? 0),
       activeParticipations: Number(membersRes.rows[0]?.cnt ?? 0),
       openEmergencies: Number(sosOpenRes.rows[0]?.cnt ?? 0),
-      realtime: getRealtimeStats(),
-      dbDriver: db.driver,
+      dbDriver: 'json',
     },
     rides: rides.rows,
     users: users.rows,
@@ -47,23 +46,22 @@ adminRouter.get('/overview', async (_req, res) => {
   });
 });
 
-adminRouter.get('/logs', async (_req, res) => {
+adminRouter.get('/logs', async (c) => {
   const db = getDb();
   const logs = await db.query(
     `SELECT al.*, u.full_name as actor_name FROM audit_logs al LEFT JOIN users u ON u.id = al.actor_user_id ORDER BY al.created_at DESC LIMIT 100`
   );
-  res.json({ logs: logs.rows });
+  return c.json({ logs: logs.rows });
 });
 
-adminRouter.patch('/users/:userId/role', async (req: AuthenticatedRequest, res) => {
-  const userId = String(req.params.userId);
-  const role = String(req.body?.role || '').toUpperCase();
+adminRouter.patch('/users/:userId/role', async (c) => {
+  const userId = String(c.req.param('userId'));
+  const role = String((await c.req.json<{ role?: unknown }>())?.role || '').toUpperCase();
   if (!['LEADER', 'MEMBER', 'ADMIN'].includes(role)) {
-    res.status(400).json({ error: 'Invalid role' });
-    return;
+    return c.json({ error: 'Invalid role' }, 400);
   }
   const db = getDb();
   await db.query('UPDATE users SET role = $1, updated_at = $2 WHERE id = $3', [role, new Date().toISOString(), userId]);
-  await writeAuditLog({ actorUserId: req.user!.id, action: 'ADMIN_ROLE_UPDATED', targetType: 'USER', targetId: userId, metadata: { role } });
-  res.json({ updated: true, role });
+  await writeAuditLog({ actorUserId: c.var.user.id, action: 'ADMIN_ROLE_UPDATED', targetType: 'USER', targetId: userId, metadata: { role } });
+  return c.json({ updated: true, role });
 });

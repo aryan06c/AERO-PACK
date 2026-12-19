@@ -19,7 +19,7 @@ const DEMO_FALLBACK_RANKINGS = [
 export default function CheckpointLeaderboardScreen() {
   const router = useAeroRouter();
   const { checkpointId } = useQueryParams<{ checkpointId?: string }>();
-  const { user, activeRide, leaderboard, wsConnected, isOfflineFallback } = useAeroPack();
+  const { user, activeRide, leaderboard, rideDataConnected } = useAeroPack();
   const [selectedCpId, setSelectedCpId] = useState<string | null>(checkpointId ?? null);
 
   useEffect(() => {
@@ -54,7 +54,7 @@ export default function CheckpointLeaderboardScreen() {
               ? `#${activeRide.ride_code} · Safe Completion Points`
               : 'Rankings'
           }
-          connected={!isOfflineFallback && wsConnected}
+          connected={rideDataConnected}
           onBack={handleBack}
         />
 
