@@ -24,6 +24,7 @@ export default function CheckpointsScreen() {
   } = useAeroPack();
 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [selectedCpId, setSelectedCpId] = useState<string | null>(null);
   const [manageSheetOpen, setManageSheetOpen] = useState(false);
   const [cpName, setCpName] = useState('');
   const [cpKm, setCpKm] = useState('92');
@@ -51,6 +52,21 @@ export default function CheckpointsScreen() {
     }
     return cards;
   }, [buckets, user?.id]);
+
+  const activeCheckpointId =
+    selectedCpId && displayBuckets.some((c) => c.bucket.checkpoint.id === selectedCpId)
+      ? selectedCpId
+      : displayBuckets.find((c) => c.tag === 'UP NEXT')?.bucket.checkpoint.id ??
+        displayBuckets[0]?.bucket.checkpoint.id ??
+        null;
+
+  const openLeaderboard = () => {
+    if (activeCheckpointId) {
+      router.push({ pathname: '/leaderboard', params: { checkpointId: activeCheckpointId } });
+    } else {
+      router.push('/leaderboard');
+    }
+  };
 
   const refLat = localPosition?.lat ?? activeRide?.start_lat ?? 18.7546;
   const refLng = localPosition?.lng ?? activeRide?.start_lng ?? 73.4062;
@@ -120,7 +136,7 @@ export default function CheckpointsScreen() {
           subtitle={activeRide ? `#${activeRide.ride_code} · ${buckets.length} Stops` : 'No Ride'}
           connected={!isOfflineFallback && wsConnected}
           rightAction={
-            <Pressable onPress={() => router.push('/leaderboard')} style={styles.lbChip}>
+            <Pressable onPress={openLeaderboard} style={styles.lbChip} accessibilityRole="button" accessibilityLabel="Open checkpoint leaderboard">
               <Trophy size={14} color="#080A0B" />
               <Text style={styles.lbChipText}>Ranks</Text>
             </Pressable>
@@ -142,9 +158,14 @@ export default function CheckpointsScreen() {
             const distKm = haversineKm(refLat, refLng, cp.lat, cp.lng).toFixed(1);
             const etaMin = Math.max(3, Math.round((Number(distKm) / 24) * 60));
             const isNext = tag === 'UP NEXT';
+            const isSelected = activeCheckpointId === cp.id;
 
             return (
-              <View key={cp.id} style={[styles.cpCard, isNext && styles.cpCardNext]}>
+              <Pressable
+                key={cp.id}
+                onPress={() => setSelectedCpId(cp.id)}
+                style={[styles.cpCard, isNext && styles.cpCardNext, isSelected && styles.cpCardSelected]}
+              >
                 <View style={styles.cpTopRow}>
                   <StatusBadge
                     label={tag}
@@ -182,7 +203,7 @@ export default function CheckpointsScreen() {
                     </Pressable>
                   </View>
                 </View>
-              </View>
+              </Pressable>
             );
           })}
         </View>
@@ -193,7 +214,7 @@ export default function CheckpointsScreen() {
             <OrangeButton
               title="Open Leaderboard"
               icon={<Trophy size={16} color="#080A0B" />}
-              onPress={() => router.push('/leaderboard')}
+              onPress={openLeaderboard}
             />
           </View>
           {isLeader ? (
@@ -296,6 +317,10 @@ const styles = StyleSheet.create({
   cpCardNext: {
     borderColor: AeroColors.orangeBorder,
     backgroundColor: AeroColors.elevatedCard,
+  },
+  cpCardSelected: {
+    borderColor: AeroColors.orange,
+    borderWidth: 1.5,
   },
   cpTopRow: {
     flexDirection: 'row',

@@ -216,6 +216,20 @@ export const RidePersistenceService = {
     return results;
   },
 
+  async listPendingSyncRides(userId: string): Promise<Array<{ ride: RecordedRideRecord; points: RecordedRoutePoint[] }>> {
+    const db = await getDb();
+    const rows = await db.getAllAsync<Record<string, unknown>>(
+      `SELECT * FROM recorded_rides WHERE user_id = ? AND status IN ('FINISHED', 'SAVED') AND sync_status = 'PENDING' ORDER BY start_time ASC LIMIT 50`,
+      [userId]
+    );
+    const results: Array<{ ride: RecordedRideRecord; points: RecordedRoutePoint[] }> = [];
+    for (const r of rows) {
+      const full = await this.getRideWithPoints(String(r.id));
+      if (full) results.push(full);
+    }
+    return results;
+  },
+
   async deleteRide(rideId: string): Promise<void> {
     const db = await getDb();
     await db.runAsync('DELETE FROM recorded_route_points WHERE ride_id = ?', [rideId]);

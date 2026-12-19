@@ -11,6 +11,36 @@ export const RideHistoryService = {
     return RidePersistenceService.getRideWithPoints(rideId);
   },
 
+  async markSavedLocally(ride: RecordedRideRecord): Promise<RecordedRideRecord> {
+    const updated: RecordedRideRecord = { ...ride, status: 'SAVED' };
+    await RidePersistenceService.saveRide(updated);
+    return updated;
+  },
+
+  async updatePrivacy(
+    ride: RecordedRideRecord,
+    patch: { hideEndpoints?: boolean; hideRiderName?: boolean; title?: string },
+    token?: string | null,
+    points?: RecordedRoutePoint[]
+  ): Promise<RecordedRideRecord> {
+    const updated: RecordedRideRecord = {
+      ...ride,
+      hideEndpoints: patch.hideEndpoints ?? ride.hideEndpoints,
+      hideRiderName: patch.hideRiderName ?? ride.hideRiderName,
+      title: patch.title ?? ride.title,
+      syncStatus: 'PENDING',
+    };
+    await RidePersistenceService.saveRide(updated);
+    if (token && (updated.status === 'FINISHED' || updated.status === 'SAVED')) {
+      const pts = points ?? (await RidePersistenceService.getRideWithPoints(ride.id))?.points ?? [];
+      const synced = await this.syncRideToBackend(token, updated, pts);
+      if (synced) {
+        return { ...updated, status: 'SAVED', syncStatus: 'SYNCED' };
+      }
+    }
+    return updated;
+  },
+
   async syncRideToBackend(
     token: string,
     ride: RecordedRideRecord,
@@ -47,6 +77,16 @@ export const RideHistoryService = {
     } catch {
       return false;
     }
+  },
+
+  async syncPendingRides(token: string, userId: string): Promise<number> {
+    const pending = await RidePersistenceService.listPendingSyncRides(userId);
+    let syncedCount = 0;
+    for (const item of pending) {
+      const ok = await this.syncRideToBackend(token, item.ride, item.points);
+      if (ok) syncedCount++;
+    }
+    return syncedCount;
   },
 
   async deleteRecordedRide(rideId: string, token?: string | null): Promise<void> {

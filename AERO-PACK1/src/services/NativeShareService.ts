@@ -1,7 +1,7 @@
 import * as MediaLibrary from 'expo-media-library';
 import * as Sharing from 'expo-sharing';
 import type { RefObject } from 'react';
-import type ViewShot from 'react-native-view-shot';
+import type { ViewShotRef } from 'react-native-view-shot';
 import type { ComputedRideSummary } from '@/services/RideSummaryService';
 import type { RecordedRoutePoint } from '@/services/DistanceCalculationService';
 
@@ -11,7 +11,7 @@ export interface ShareActionResult {
 }
 
 export const NativeShareService = {
-  async captureCardUri(viewShotRef: RefObject<ViewShot | null>): Promise<string> {
+  async captureCardUri(viewShotRef: RefObject<ViewShotRef | null>): Promise<string> {
     if (!viewShotRef.current || typeof viewShotRef.current.capture !== 'function') {
       throw new Error('Share card renderer is not ready');
     }
@@ -23,7 +23,7 @@ export const NativeShareService = {
   },
 
   async shareRideCard(params: {
-    viewShotRef: RefObject<ViewShot | null>;
+    viewShotRef: RefObject<ViewShotRef | null>;
     summary: ComputedRideSummary;
     points: RecordedRoutePoint[];
     riderName: string | null;
@@ -47,19 +47,19 @@ export const NativeShareService = {
   },
 
   async saveRideCardToPhotos(params: {
-    viewShotRef: RefObject<ViewShot | null>;
+    viewShotRef: RefObject<ViewShotRef | null>;
     summary: ComputedRideSummary;
     points: RecordedRoutePoint[];
     riderName: string | null;
     hideEndpoints: boolean;
   }): Promise<ShareActionResult> {
     try {
-      const perm = await MediaLibrary.requestPermissionsAsync();
+      const perm = await MediaLibrary.requestPermissionsAsync(true, ['photo']);
       if (perm.status !== 'granted') {
         return { ok: false, message: 'Photo Library permission is required to save the share card image.' };
       }
       const uri = await this.captureCardUri(params.viewShotRef);
-      await MediaLibrary.saveToLibraryAsync(uri);
+      await MediaLibrary.Asset.create(uri);
       return { ok: true, message: 'Share card PNG saved to device Photos.' };
     } catch (err) {
       return { ok: false, message: (err as Error).message || 'Failed to save image to device.' };

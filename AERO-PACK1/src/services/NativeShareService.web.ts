@@ -1,11 +1,20 @@
 import type { RefObject } from 'react';
-import type ViewShot from 'react-native-view-shot';
+import type { ViewShotRef } from 'react-native-view-shot';
 import { formatDurationHms, type RecordedRoutePoint } from '@/services/DistanceCalculationService';
 import type { ComputedRideSummary } from '@/services/RideSummaryService';
 
 export interface ShareActionResult {
   ok: boolean;
   message: string;
+}
+
+export function maskRoutePointsForPrivacy(
+  points: RecordedRoutePoint[],
+  hideEndpoints: boolean
+): RecordedRoutePoint[] {
+  if (!hideEndpoints || points.length < 12) return points;
+  const trim = Math.max(1, Math.min(Math.floor(points.length * 0.08), 10));
+  return points.slice(trim, points.length - trim);
 }
 
 function renderShareCardCanvasPng(params: {
@@ -62,9 +71,10 @@ function renderShareCardCanvasPng(params: {
     ctx.fill();
     ctx.stroke();
 
-    if (params.points.length >= 2) {
-      const lats = params.points.map((p) => p.latitude);
-      const lngs = params.points.map((p) => p.longitude);
+    const displayPoints = maskRoutePointsForPrivacy(params.points, params.hideEndpoints);
+    if (displayPoints.length >= 2) {
+      const lats = displayPoints.map((p) => p.latitude);
+      const lngs = displayPoints.map((p) => p.longitude);
       const minLat = Math.min(...lats);
       const maxLat = Math.max(...lats);
       const minLng = Math.min(...lngs);
@@ -80,12 +90,24 @@ function renderShareCardCanvasPng(params: {
         y: boxY + ((maxLat - lat) / Math.max(0.0001, maxLat - minLat)) * boxH,
       });
 
+      ctx.strokeStyle = 'rgba(255, 122, 24, 0.28)';
+      ctx.lineWidth = 22;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      displayPoints.forEach((pt, idx) => {
+        const p = project(pt.latitude, pt.longitude);
+        if (idx === 0) ctx.moveTo(p.x, p.y);
+        else ctx.lineTo(p.x, p.y);
+      });
+      ctx.stroke();
+
       ctx.strokeStyle = '#FF7A18';
       ctx.lineWidth = 10;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.beginPath();
-      params.points.forEach((pt, idx) => {
+      displayPoints.forEach((pt, idx) => {
         const p = project(pt.latitude, pt.longitude);
         if (idx === 0) ctx.moveTo(p.x, p.y);
         else ctx.lineTo(p.x, p.y);
@@ -93,8 +115,8 @@ function renderShareCardCanvasPng(params: {
       ctx.stroke();
 
       if (!params.hideEndpoints) {
-        const start = project(params.points[0].latitude, params.points[0].longitude);
-        const end = project(params.points[params.points.length - 1].latitude, params.points[params.points.length - 1].longitude);
+        const start = project(displayPoints[0].latitude, displayPoints[0].longitude);
+        const end = project(displayPoints[displayPoints.length - 1].latitude, displayPoints[displayPoints.length - 1].longitude);
         ctx.fillStyle = '#39C77A';
         ctx.beginPath();
         ctx.arc(start.x, start.y, 12, 0, Math.PI * 2);
@@ -142,7 +164,7 @@ function renderShareCardCanvasPng(params: {
 
 export const NativeShareService = {
   async shareRideCard(params: {
-    viewShotRef: RefObject<ViewShot | null>;
+    viewShotRef: RefObject<ViewShotRef | null>;
     summary: ComputedRideSummary;
     points: RecordedRoutePoint[];
     riderName: string | null;
@@ -176,7 +198,7 @@ export const NativeShareService = {
   },
 
   async saveRideCardToPhotos(params: {
-    viewShotRef: RefObject<ViewShot | null>;
+    viewShotRef: RefObject<ViewShotRef | null>;
     summary: ComputedRideSummary;
     points: RecordedRoutePoint[];
     riderName: string | null;

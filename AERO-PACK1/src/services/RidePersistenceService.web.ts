@@ -105,6 +105,24 @@ export const RidePersistenceService = {
     return out;
   },
 
+  async listPendingSyncRides(userId: string): Promise<Array<{ ride: RecordedRideRecord; points: RecordedRoutePoint[] }>> {
+    const all = await loadAllRides();
+    const mine = all
+      .filter(
+        (r) =>
+          r.userId === userId &&
+          (r.status === 'FINISHED' || r.status === 'SAVED') &&
+          r.syncStatus === 'PENDING'
+      )
+      .sort((a, b) => a.startTime.localeCompare(b.startTime));
+    const out: Array<{ ride: RecordedRideRecord; points: RecordedRoutePoint[] }> = [];
+    for (const r of mine) {
+      const points = await loadPoints(r.id);
+      out.push({ ride: r, points });
+    }
+    return out;
+  },
+
   async deleteRide(rideId: string): Promise<void> {
     const all = await loadAllRides();
     await saveAllRides(all.filter((r) => r.id !== rideId));

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Download,
   HelpCircle,
+  History,
   Lock,
   LogOut,
   MapPin,
@@ -25,6 +26,13 @@ export default function MoreSettingsScreen() {
   const isLeader = user?.role === 'LEADER' || user?.role === 'ADMIN';
 
   const rows = [
+    {
+      key: 'ride-history',
+      title: 'Ride History',
+      sub: 'Recorded Rides & Stats',
+      Icon: History,
+      onPress: () => router.push('/ride-history'),
+    },
     {
       key: 'offline',
       title: 'Offline Maps',
@@ -110,8 +118,12 @@ export default function MoreSettingsScreen() {
           connected={!isOfflineFallback && wsConnected}
         />
 
-        {/* Compact 2-Column Icon Grid (Fits viewport with zero scroll) */}
-        <View style={styles.grid}>
+        {/* Compact 2-Column Icon Grid */}
+        <ScrollView
+          style={styles.gridScroll}
+          contentContainerStyle={styles.grid}
+          showsVerticalScrollIndicator={false}
+        >
           {rows.map(({ key, title, sub, Icon, onPress }) => (
             <Pressable
               key={key}
@@ -120,7 +132,7 @@ export default function MoreSettingsScreen() {
             >
               <View style={styles.tileTop}>
                 <View style={styles.iconBox}>
-                  <Icon size={17} color={AeroColors.orangeBright} />
+                  <Icon size={16} color={AeroColors.orangeBright} />
                 </View>
                 <ChevronRight size={14} color={AeroColors.textMuted} />
               </View>
@@ -130,10 +142,11 @@ export default function MoreSettingsScreen() {
               </View>
             </Pressable>
           ))}
-        </View>
+        </ScrollView>
 
         <SecondaryButton
           title="Log Out"
+          compact
           danger
           icon={<LogOut size={16} color={AeroColors.danger} />}
           onPress={logout}
@@ -149,27 +162,29 @@ const styles = StyleSheet.create({
     flex: 1,
     paddingHorizontal: 14,
     paddingTop: 6,
-    paddingBottom: 10,
+    paddingBottom: 6,
     gap: 8,
-    justifyContent: 'space-between',
+  },
+  gridScroll: {
+    flex: 1,
   },
   grid: {
-    flex: 1,
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
-    alignContent: 'space-evenly',
+    paddingBottom: 4,
   },
   tile: {
     width: '48.5%',
-    minHeight: 72,
+    minHeight: 62,
     backgroundColor: AeroColors.card,
     borderRadius: AeroRadius.md,
     borderWidth: 1,
     borderColor: AeroColors.divider,
-    paddingHorizontal: 11,
-    paddingVertical: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
     justifyContent: 'space-between',
+    gap: 4,
   },
   tileTop: {
     flexDirection: 'row',
@@ -177,8 +192,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   iconBox: {
-    width: 30,
-    height: 30,
+    width: 28,
+    height: 28,
     borderRadius: AeroRadius.xs,
     backgroundColor: AeroColors.orangeMuted,
     alignItems: 'center',
@@ -186,12 +201,12 @@ const styles = StyleSheet.create({
   },
   tileTitle: {
     color: AeroColors.textPrimary,
-    fontSize: 13,
+    fontSize: 12.5,
     fontWeight: '800',
   },
   tileSub: {
     color: AeroColors.textSecondary,
-    fontSize: 10.5,
+    fontSize: 10,
     fontWeight: '600',
   },
 });

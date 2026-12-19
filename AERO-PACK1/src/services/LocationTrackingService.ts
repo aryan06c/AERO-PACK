@@ -107,25 +107,62 @@ export const LocationTrackingService = {
       return { servicesEnabled: false, foregroundGranted: false, backgroundGranted: false };
     }
 
-    const fg = await Location.requestForegroundPermissionsAsync();
-    if (fg.status !== 'granted') {
+    let fgGranted = false;
+    try {
+      const fg = await Location.requestForegroundPermissionsAsync();
+      fgGranted = fg.status === 'granted';
+    } catch {
+      emitError('PERMISSION_DENIED', 'Unable to request location permission on this device.');
+      return { servicesEnabled: true, foregroundGranted: false, backgroundGranted: false };
+    }
+
+    if (!fgGranted) {
       emitError('PERMISSION_DENIED', 'Location permission is required to record your ride distance and route.');
       return { servicesEnabled: true, foregroundGranted: false, backgroundGranted: false };
     }
 
-    const bg = await Location.requestBackgroundPermissionsAsync();
-    if (bg.status !== 'granted') {
+    let bgGranted = false;
+    try {
+      const bg = await Location.requestBackgroundPermissionsAsync();
+      bgGranted = bg.status === 'granted';
+    } catch {
+      bgGranted = false;
+    }
+
+    if (!bgGranted) {
       emitError(
         'BACKGROUND_DENIED',
-        'Background ("Allow all the time") location permission was not granted. Recording will pause if the app leaves the screen.'
+        'Background ("Allow all the time") location permission was not granted. Recording will continue while the app is open, but may pause when backgrounded or locked.'
       );
     }
 
     return {
       servicesEnabled: true,
       foregroundGranted: true,
-      backgroundGranted: bg.status === 'granted',
+      backgroundGranted: bgGranted,
+      platformWarning: bgGranted
+        ? undefined
+        : 'Background ("Allow all the time") location is off. Keep AeroPack open during your ride or grant Always Allow in Settings.',
     };
+  },
+
+  async getLastKnownPosition(): Promise<RawGpsFix | null> {
+    if (Platform.OS === 'web') return null;
+    try {
+      const loc = await Location.getLastKnownPositionAsync({ maxAge: 120_000, requiredAccuracy: 100 });
+      if (!loc) return null;
+      return {
+        latitude: loc.coords.latitude,
+        longitude: loc.coords.longitude,
+        altitude: loc.coords.altitude ?? null,
+        accuracy: loc.coords.accuracy ?? null,
+        speed: loc.coords.speed ?? null,
+        heading: loc.coords.heading ?? null,
+        timestamp: new Date(loc.timestamp || Date.now()).toISOString(),
+      };
+    } catch {
+      return null;
+    }
   },
 
   async startSharedTracking(options?: { batterySaver?: boolean }): Promise<LocationPermissionReport> {
@@ -171,24 +208,29 @@ export const LocationTrackingService = {
     }
 
     // Native foreground watch for responsive live UI
-    foregroundSubscription = await Location.watchPositionAsync(
-      {
-        accuracy: options?.batterySaver ? Location.Accuracy.Balanced : Location.Accuracy.BestForNavigation,
-        timeInterval,
-        distanceInterval,
-      },
-      (loc) => {
-        emitFix({
-          latitude: loc.coords.latitude,
-          longitude: loc.coords.longitude,
-          altitude: loc.coords.altitude ?? null,
-          accuracy: loc.coords.accuracy ?? null,
-          speed: loc.coords.speed ?? null,
-          heading: loc.coords.heading ?? null,
-          timestamp: new Date(loc.timestamp || Date.now()).toISOString(),
-        });
-      }
-    );
+    try {
+      foregroundSubscription = await Location.watchPositionAsync(
+        {
+          accuracy: options?.batterySaver ? Location.Accuracy.Balanced : Location.Accuracy.BestForNavigation,
+          timeInterval,
+          distanceInterval,
+        },
+        (loc) => {
+          emitFix({
+            latitude: loc.coords.latitude,
+            longitude: loc.coords.longitude,
+            altitude: loc.coords.altitude ?? null,
+            accuracy: loc.coords.accuracy ?? null,
+            speed: loc.coords.speed ?? null,
+            heading: loc.coords.heading ?? null,
+            timestamp: new Date(loc.timestamp || Date.now()).toISOString(),
+          });
+        }
+      );
+    } catch (err) {
+      emitError('SIGNAL_LOST', (err as Error).message || 'Could not start GPS position watch.');
+      return perms;
+    }
 
     // Native Android Foreground Service / iOS Core Location Background updates
     if (perms.backgroundGranted) {

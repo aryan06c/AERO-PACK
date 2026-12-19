@@ -6,6 +6,7 @@ import { Platform, StyleSheet, View } from 'react-native';
 
 import { AeroColors } from '@/constants/aeropack-theme';
 import { AeroPackProvider, useAeroPack } from '@/context/AeroPackContext';
+import { RideRecordingProvider } from '@/context/RideRecordingContext';
 import { AuthGate } from '@/components/aeropack/AuthGate';
 import AppTabs from '@/components/app-tabs';
 
@@ -50,7 +51,9 @@ export default function RootLayout() {
     <ThemeProvider value={AeroDarkTheme}>
       <StatusBar style="light" />
       <AeroPackProvider>
-        <RootShell />
+        <RideRecordingProvider>
+          <RootShell />
+        </RideRecordingProvider>
       </AeroPackProvider>
     </ThemeProvider>
   );
